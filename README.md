@@ -59,3 +59,4 @@ python deploy_ai.py <包名> -t B,C         # 只分发到指定目标
 
 凭据建议改用环境变量（`S3_ACCESS_KEY` / `S3_SECRET_KEY`）或只写 `password_sha256`，不要把明文密码提交到仓库。
 # testing_Console_Algorithm-
+# testing_Console_Algorithm-
