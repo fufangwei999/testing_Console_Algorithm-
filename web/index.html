@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 包分发控制台</title>
+<script>
+  /* 先定主题，避免刷新时闪一下白/黑；支持 ?theme=dark|light 强制指定 */
+  (function () {
+    var t = null;
+    try {
+      var q = new URLSearchParams(location.search).get("theme");
+      if (q === "dark" || q === "light") {
+        t = q;
+        localStorage.setItem("console-theme", q);
+      } else {
+        t = localStorage.getItem("console-theme");
+      }
+    } catch (e) { /* 忽略 */ }
+    document.documentElement.setAttribute("data-theme", t === "dark" ? "dark" : "light");
+  })();
+</script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="pulse" aria-hidden="true"></span>
+    <h1>AI 包分发控制台</h1>
+  </div>
+  <div class="env" id="envChips" aria-live="polite"></div>
+  <div class="topbar-actions">
+    <button type="button" id="btnTheme" class="ghost theme-btn" aria-pressed="false"
+            aria-label="切换白天/黑夜模式" title="切换白天/黑夜模式">
+      <span class="ico" id="themeIco" aria-hidden="true">☾</span>
+      <span id="themeLabel">黑夜</span>
+    </button>
+    <button type="button" id="btnReload" class="ghost">刷新状态</button>
+    <button type="button" id="btnLogout" class="ghost">退出登录</button>
+  </div>
+</header>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<main class="layout">
+  <!-- 左：包列表 -->
+  <section class="panel pkg-panel" aria-labelledby="pkgTitle">
+    <div class="panel-head">
+      <h2 id="pkgTitle">服务器A 候选包</h2>
+      <span class="hint" id="pkgCount">-</span>
+    </div>
+    <div class="search">
+      <input id="pkgSearch" type="search" placeholder="按名字筛选，回车刷新" aria-label="按名字筛选包">
+      <button type="button" id="btnPkgRefresh" class="ghost" title="从服务器A 重新拉取">↻</button>
+    </div>
+    <ul id="pkgList" class="pkg-list" role="listbox" aria-label="候选包列表" tabindex="0"></ul>
+    <div class="pkg-actions">
+      <button type="button" id="btnDry" class="ghost">预演 (dry-run)</button>
+      <button type="button" id="btnDeploy" class="primary">全部部署</button>
+    </div>
+    <!-- 按目标一键落地：按钮由 /api/config 的 targets 动态生成 -->
+    <div class="pkg-actions" id="targetActions"></div>
+    <!-- 别的网页/用户正在执行时显示：剩余时间 + 强制结束 -->
+    <div class="lock-tip" id="lockTip" hidden>
+      <span id="lockTipText"></span>
+      <button type="button" id="btnForce" class="ghost small" hidden>强制结束</button>
+    </div>
+    <p class="foot-note" id="pkgNote">预演也会真实下载并解压包，只是不写入服务器B。</p>
+  </section>
+
+  <!-- 右：流水线 -->
+  <section class="panel flow-panel" aria-labelledby="flowTitle">
+    <div class="panel-head">
+      <h2 id="flowTitle">部署流水线</h2>
+      <span class="hint" id="flowState">空闲</span>
+    </div>
+    <ol id="stages" class="stages" aria-label="部署阶段"></ol>
+
+    <div id="progressWrap" class="progress-wrap" hidden>
+      <div class="bar"><div id="progressBar" class="bar-fill"></div></div>
+      <div class="progress-text" id="progressText"></div>
+    </div>
+
+    <div id="planBox" class="plan-box" hidden>
+      <pre id="planText"></pre>
+      <div class="plan-actions">
+        <button type="button" id="btnConfirm" class="primary">确认执行</button>
+        <button type="button" id="btnCancelConfirm" class="ghost">取消</button>
+      </div>
+    </div>
+
+    <div class="log-head">
+      <h3>执行日志</h3>
+      <div class="log-tools">
+        <label class="check"><input type="checkbox" id="autoScroll" checked> 自动滚动</label>
+        <button type="button" id="btnCopyLog" class="ghost small">复制</button>
+        <button type="button" id="btnClearLog" class="ghost small">清空</button>
+      </div>
+    </div>
+    <pre id="logConsole" class="log-console" aria-live="polite" aria-label="部署日志"></pre>
+  </section>
+</main>
+
+<!-- 多服务器终端：每台目标一个 tab -->
+<section class="panel term-panel" aria-labelledby="termTitle">
+  <div class="panel-head">
+    <h2 id="termTitle">服务器终端</h2>
+    <div class="term-tabs" id="termTabs" role="tablist" aria-label="选择服务器"></div>
+    <div class="term-path">
+      <button type="button" id="btnUp" class="ghost small" title="返回上一级 (Ctrl+↑)">↑</button>
+      <nav id="termCrumbs" class="crumbs" aria-label="当前目录"></nav>
+      <button type="button" id="btnBrowse" class="ghost small" title="刷新目录">↻</button>
+    </div>
+  </div>
+
+  <div id="dirList" class="dir-list" hidden></div>
+
+  <div class="quick">
+    <span>快捷（点击即执行，Shift+点击只填入）：</span>
+    <button type="button" class="chip" data-cmd="ls -lh">ls -lh</button>
+    <button type="button" class="chip" data-cmd="ls -lh Ai 2>/dev/null || ls -lh">Ai 目录</button>
+    <button type="button" class="chip" data-cmd="df -h .">df -h</button>
+    <button type="button" class="chip" data-cmd="free -h">free -h</button>
+    <button type="button" class="chip" data-cmd="nvidia-smi">nvidia-smi</button>
+    <button type="button" class="chip" data-cmd="ps -ef | grep -i ai_service | grep -v grep">进程检查</button>
+    <button type="button" class="chip" data-cmd="tail -n 40 logs/*.log 2>/dev/null || echo 没有日志">日志尾巴</button>
+    <!-- 模板指令：点击填入前缀，再点上方文件名补全后两个参数 -->
+    <button type="button" class="chip tpl" data-run="./lyzh_test_execute"
+            title="点击后在输入框填入，再点上方文件名补全后两个参数">lyzh_test_execute</button>
+    <button type="button" class="chip tpl" data-run="./mainCalPercision"
+            title="点击后在输入框填入，再点上方文件名补全后两个参数">mainCalPercision</button>
+  </div>
+
+  <!-- 测试指令跨服务器互斥时显示：谁在跑 + 倒计时 + 强制结束 -->
+  <div class="lock-tip" id="termLockTip" hidden>
+    <span id="termLockText"></span>
+    <button type="button" id="btnTermForce" class="ghost small" hidden>强制结束</button>
+  </div>
+
+  <form id="termForm" class="term-form" autocomplete="off">
+    <span class="prompt" aria-hidden="true">$</span>
+    <input id="termInput" type="text" placeholder="Enter 运行；↑↓ 历史，Tab 补全，Ctrl+C 中断" aria-label="要执行的命令">
+    <button type="submit" class="primary">执行</button>
+    <button type="button" id="btnStop" class="ghost">停止</button>
+  </form>
+  <div class="term-meta" id="termMeta"></div>
+  <div id="termOutputs"></div>
+</section>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

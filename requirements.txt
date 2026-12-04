@@ -1,0 +1,5 @@
+# 部署控制台依赖（CLI 与 Web 共用）
+# 安装: python -m pip install -r requirements.txt
+flask>=3.0,<4          # Web 控制台（CLI 不需要）
+paramiko>=2.8          # SSH / SFTP 到服务器B
+PyYAML>=5.4            # 读取 config.yaml

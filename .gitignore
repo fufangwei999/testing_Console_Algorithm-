@@ -1,0 +1,20 @@
+# 运行时产生的目录
+__pycache__/
+*.py[cod]
+_work/
+logs/
+_logs/
+_state/
+
+# 本地真实配置与密钥（只提交 config.example.yaml）
+config.yaml
+_config_local.yaml
+.web_secret
+_cert/
+*.key
+*.crt
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
