@@ -1,4 +1,4 @@
-/* AI 包分发控制台前端：SSE 拉事件，纯原生实现，无外部依赖 */
+/* AI 算法测试控制台前端：SSE 拉事件，纯原生实现，无外部依赖 */
 (() => {
   "use strict";
 
@@ -349,21 +349,24 @@
   }
 
   // ---------- 部署锁：谁在占用、还要多久 ----------
-  // target 为空表示“全部部署”：任何锁都会挡住
+  // target 为空表示“全部部署”：只剩全量锁和该目标的锁会挡住
   function lockFor(target) {
     return (state.locks || []).find((it) => {
-      if (it.resource === "test:run") return false;   // 测试指令锁单独显示
       if (state.deployTaskId && it.task_id === state.deployTaskId) return false;
       if (it.resource === "global") return true;
       return target ? it.resource === `target:${target}` : true;
     }) || null;
   }
 
+  // 只看当前这台服务器有没有测试指令在跑（别的机器跑不影响这里）
   function testLock() {
-    return (state.locks || []).find((it) => it.resource === "test:run") || null;
+    const s = activeSession();
+    if (!s) return null;
+    return (state.locks || []).find(
+      (it) => it.kind === "test" && it.resource === `target:${s.name}`) || null;
   }
 
-  // 一台服务器在跑测试指令时，其它服务器的输入框锁住并显示倒计时
+  // 本机在跑测试指令时锁住输入框并显示倒计时
   function syncTermLock() {
     const tl = testLock();
     const s = activeSession();
@@ -402,9 +405,14 @@
     const lb = lockFor("");
     if (lb) {
       el.lockTip.hidden = false;
-      el.lockTipText.textContent = lb.awaiting_confirm
-        ? `${lb.owner} 的任务正在等待人工确认，${fmtLeft(lb)}后自动释放`
-        : `${lb.owner} 正在执行部署，预计 ${fmtLeft(lb)}后可执行（卡住会超时自动释放）`;
+      if (lb.kind === "test") {
+        el.lockTipText.textContent =
+          `${lb.owner} 正在执行测试指令，预计 ${fmtLeft(lb)}后可部署`;
+      } else {
+        el.lockTipText.textContent = lb.awaiting_confirm
+          ? `${lb.owner} 的任务正在等待人工确认，${fmtLeft(lb)}后自动释放`
+          : `${lb.owner} 正在执行部署，预计 ${fmtLeft(lb)}后可执行（卡住会超时自动释放）`;
+      }
       el.btnForce.hidden = false;
       el.btnForce.dataset.taskId = lb.task_id;
     } else {

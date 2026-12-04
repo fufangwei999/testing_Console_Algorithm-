@@ -15,7 +15,7 @@ cwd 跨命令保留，多台服务器可以同时在各自终端里跑命令。
 注意:
     * 终端会在服务器B 上执行任意命令；默认只监听 127.0.0.1。
     * 监听非本机地址时，若没配 web.access_token 会自动生成临时 token，
-      URL 形如 http://192.168.8.39:8770/?token=xxxxx，浏览器会记住 cookie。
+      URL 形如 http://192.168.13.15:8770/?token=xxxxx，浏览器会记住 cookie。
     * 部署复用 deploy_ai.py 的全部逻辑（备份、校验、回滚都在）。
 """
 
@@ -869,15 +869,15 @@ def _lock_owner() -> str:
 
 
 # 终端里的跨服务器互斥指令：一台在跑，其它机器的输入框先锁住
+# 终端里的测试指令：只锁执行它的那台服务器，不影响别的机器部署
 TEST_CMDS = ("./mainCalPercision", "./lyzh_test_execute")
-TEST_RES = deploy_lock.DeployLock.EXCLUSIVE
 TEST_ETA = 900.0        # 倒计时基准，到点后回落到租约时间
 
 
 def _busy_text(info: Dict[str, Any]) -> str:
     who = info.get("owner") or "其他用户"
     res = str(info.get("resource") or "")
-    kind = "测试指令" if res == deploy_lock.DeployLock.EXCLUSIVE else "部署"
+    kind = "测试指令" if info.get("kind") == "test" else "部署"
     if info.get("awaiting_confirm"):
         return f"{who} 的任务正在等待人工确认，剩余 {info.get('remaining_sec', 0)} 秒"
     return (f"{who} 正在执行{kind}（{info.get('note') or res}），"
@@ -1002,10 +1002,13 @@ def api_exec():
 
     is_test = any(k in command for k in TEST_CMDS)
     task = Task("exec", title=f"[{term.name}] {command}")
+    # 锁粒度跟部署一致：只锁这一台服务器，别的机器照常部署
+    res = deploy_lock.DeployLock.target_res(term.name)
 
-    # 普通命令：有测试指令在跑时直接拦下，不用等它做完
+    # 普通命令：这台服务器上有测试指令在跑就拦下
     if not is_test:
-        held = [b for b in DEPLOY_LOCK.status() if b["resource"] == TEST_RES]
+        held = [b for b in DEPLOY_LOCK.status()
+                if b["resource"] == res and b.get("kind") == "test"]
         if held:
             return jsonify(ok=False, code="BUSY", error=_busy_text(held[0]),
                            busy=held[0]), 409
@@ -1017,15 +1020,15 @@ def api_exec():
                          daemon=True).start()
         return jsonify(ok=True, task_id=task.id, cwd=want, target=term.name)
 
-    # 测试指令：跨服务器独占，owner 用服务器名，方便前端提示是谁在跑
+    # 测试指令：占本目标的锁，owner 用服务器名，方便前端提示是谁在跑
     ok, info = DEPLOY_LOCK.acquire(
-        [TEST_RES], task.id, owner=term.name, eta_sec=TEST_ETA,
-        note=command[:80])
+        [res], task.id, owner=term.name, eta_sec=TEST_ETA,
+        note=command[:80], kind="test")
     if not ok:
         TASKS.pop(task.id, None)
         return jsonify(ok=False, code="BUSY", error=_busy_text(info), busy=info), 409
 
-    lease = deploy_lock.Lease(DEPLOY_LOCK, [TEST_RES], task.id, info["fencing"])
+    lease = deploy_lock.Lease(DEPLOY_LOCK, [res], task.id, info["fencing"])
     task.lease = lease
     th = threading.Thread(target=run_command, args=(task, command, want, term.name),
                           daemon=True)

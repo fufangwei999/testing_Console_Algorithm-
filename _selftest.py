@@ -729,18 +729,19 @@ def main():
         webapp._PKG_CACHE.update(at=0.0, items=[])
         c = webapp.app.test_client()
 
-        # 独占锁与任何资源互斥
+        # 测试指令锁只锁执行它的那台服务器，不影响别的目标
         lkz = dl.DeployLock(ttl=10.0, stall_timeout=10.0, hard_timeout=10.0,
                             reap_interval=10.0)
-        okz, _ = lkz.acquire([dl.DeployLock.target_res("B")], "t-b", "u1")
-        check("普通目标锁可获取", okz)
-        okz2, _ = lkz.acquire([dl.DeployLock.EXCLUSIVE], "t-x", "u2")
-        check("有目标锁时独占锁被拒", not okz2, str(okz2))
-        lkz.release([dl.DeployLock.target_res("B")], "t-b", 1)
-        okz3, _ = lkz.acquire([dl.DeployLock.EXCLUSIVE], "t-x2", "u2")
-        check("独占锁可获取", okz3)
-        okz4, _ = lkz.acquire([dl.DeployLock.target_res("B")], "t-b2", "u1")
-        check("独占锁挡住其它目标", not okz4)
+        res_b = dl.DeployLock.target_res("B")
+        res_c = dl.DeployLock.target_res("C")
+        okz, _ = lkz.acquire([res_b], "t-x", "srv-B", kind="test")
+        check("测试指令锁可获取", okz)
+        okz2, _ = lkz.acquire([res_c], "t-y", "srv-C")
+        check("其它目标不受测试锁影响", okz2, "另一台服务器应该能正常占锁")
+        okz3, _ = lkz.acquire([res_b], "t-z", "srv-B2")
+        check("同目标被测试锁挡住", not okz3)
+        check("状态里能区分测试锁",
+              any(b.get("kind") == "test" for b in lkz.status()))
 
         # HTTP：一台在跑，另一台连普通命令都发不出去
         for it in webapp.DEPLOY_LOCK.status():
@@ -763,8 +764,9 @@ def main():
             check("测试指令创建成功",
                   r.status_code == 200 and bool(d.get("task_id")), str(d)[:200])
             st = webapp.DEPLOY_LOCK.status()
-            check("测试指令占用独占锁",
-                  any(b["resource"] == "test:run" for b in st), str(st)[:200])
+            check("测试指令只占本目标的锁",
+                  any(b["resource"] == dl.DeployLock.target_res("B")
+                      and b.get("kind") == "test" for b in st), str(st)[:200])
 
             r2 = c.post("/api/exec", json={"command": "ls -lh", "target": "B"})
             d2 = r2.get_json() or {}
@@ -778,10 +780,16 @@ def main():
                 "command": "./lyzh_test_execute ./Ai/det/Yy ./b ./bout426", "target": "B"})
             check("第二条测试指令也被拒", r3.status_code == 409, str(r3.status_code))
 
+            r6 = c.post("/api/deploy", json={"name": "ai_pkg_20261107.tar.gz",
+                                             "target": "B"})
+            check("测试指令期间不能部署到同一目标",
+                  r6.status_code == 409, str(r6.status_code))
+
             r4 = c.post("/api/deploy/force", json={"task_id": d.get("task_id")})
             check("强制结束测试指令", r4.status_code == 200, str(r4.status_code))
             check("强制结束后锁释放",
-                  not any(b["resource"] == "test:run" for b in webapp.DEPLOY_LOCK.status()))
+                  not any(b["resource"] == dl.DeployLock.target_res("B")
+                          for b in webapp.DEPLOY_LOCK.status()))
 
             r5 = c.post("/api/exec", json={"command": "ls", "target": "B"})
             check("结束后普通命令可执行", r5.status_code == 200, str(r5.status_code))

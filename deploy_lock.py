@@ -131,8 +131,8 @@ class DeployLock:
     """按资源维度的租约锁；state_path 非空时跨进程生效。"""
 
     GLOBAL = "global"
-    # 与任何资源都互斥的独占锁（终端里的测试指令用），
-    # 一台机器在跑，别的机器连命令都不能发
+    # 历史遗留：旧版本测试指令用过这个全局独占锁，
+    # 现在改成按 target:<服务器名> 加锁，这里只为清理老状态文件
     EXCLUSIVE = "test:run"
 
     def __init__(
@@ -231,6 +231,7 @@ class DeployLock:
         eta_sec: Optional[float] = None,
         note: str = "",
         idem: str = "",
+        kind: str = "",
     ) -> Tuple[bool, Dict[str, Any]]:
         """尝试占锁。返回 (是否成功, 信息)。
 
@@ -268,6 +269,7 @@ class DeployLock:
                     "fencing": fencing,
                     "note": note,
                     "idem": idem,
+                    "kind": kind,
                     "started_at": now,
                     "heartbeat_at": now,
                     "lease_expire_at": now + self.ttl,
@@ -293,13 +295,14 @@ class DeployLock:
 
     def _conflict(self, recs: Dict[str, Any], resources: List[str],
                   now: float) -> Optional[Dict[str, Any]]:
-        # 全量部署和独占锁都与任何资源冲突
-        want_all = self.GLOBAL in resources or self.EXCLUSIVE in resources
+        # 全量部署与任何资源冲突；单目标之间互不影响
+        want_all = self.GLOBAL in resources
         for rec in recs.values():
             if rec["lease_expire_at"] <= now:
                 continue
-            if (want_all
-                    or rec["resource"] in (self.GLOBAL, self.EXCLUSIVE)
+            if rec["resource"] == self.EXCLUSIVE:
+                continue        # 旧版本的全局锁，升级后不再生效
+            if (want_all or rec["resource"] == self.GLOBAL
                     or rec["resource"] in resources):
                 return rec
         return None
@@ -410,6 +413,7 @@ class DeployLock:
             "task_id": rec["task_id"],
             "owner": rec["owner"],
             "note": rec.get("note", ""),
+            "kind": rec.get("kind", ""),
             "phase": rec.get("phase", ""),
             "progress": rec.get("progress", 0.0),
             "running_sec": int(elapsed),
@@ -423,7 +427,8 @@ class DeployLock:
     def status(self) -> List[Dict[str, Any]]:
         now = time.time()
         with self._tx() as st:
-            recs = [r for r in st["records"].values() if r["lease_expire_at"] > now]
+            recs = [r for r in st["records"].values()
+                    if r["lease_expire_at"] > now and r["resource"] != self.EXCLUSIVE]
             return [self.busy_info(r, now) for r in recs]
 
     def is_busy(self) -> bool:
@@ -448,6 +453,9 @@ class DeployLock:
     def _reap_locked(self, recs: Dict[str, Any], now: float) -> List[Tuple[Dict[str, Any], str]]:
         dead: List[Tuple[Dict[str, Any], str]] = []
         for res in list(recs.keys()):
+            if res == self.EXCLUSIVE:      # 清掉旧版本留下的全局锁
+                del recs[res]
+                continue
             rec = recs[res]
             reason = self._judge(rec, now)
             if reason:
