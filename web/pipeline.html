@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>报告生成台 · AI 算法测试控制台</title>
+<script>
+  /* 先定主题，避免刷新时闪一下白/黑；与首页共用 console-theme */
+  (function () {
+    var t = null;
+    try {
+      var q = new URLSearchParams(location.search).get("theme");
+      if (q === "dark" || q === "light") {
+        t = q;
+        localStorage.setItem("console-theme", q);
+      } else {
+        t = localStorage.getItem("console-theme");
+      }
+    } catch (e) { /* 忽略 */ }
+    document.documentElement.setAttribute("data-theme", t === "dark" ? "dark" : "light");
+  })();
+</script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="pulse" aria-hidden="true"></span>
+    <h1>AI 算法测试控制台</h1>
+  </div>
+  <nav class="nav-tabs" aria-label="页面导航">
+    <!-- 内嵌在首页时点它 = 通知父页面切回控制台（不重新加载任何页面） -->
+    <a class="nav-tab" id="navConsole" href="/"
+       title="回到部署控制台">部署控制台</a>
+    <a class="nav-tab active" href="/pipeline" aria-current="page">报告生成台</a>
+  </nav>
+  <div class="env" id="envChips" aria-live="polite"></div>
+  <div class="topbar-actions">
+    <button type="button" id="btnTheme" class="ghost theme-btn" aria-pressed="false"
+            aria-label="切换白天/黑夜模式" title="切换白天/黑夜模式">
+      <span class="ico" id="themeIco" aria-hidden="true">☾</span>
+      <span id="themeLabel">黑夜</span>
+    </button>
+    <button type="button" id="btnReload" class="ghost">刷新配置</button>
+    <button type="button" id="btnLogout" class="ghost">退出登录</button>
+  </div>
+</header>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<main class="layout pipeline-layout">
+  <!-- 左：参数 -->
+  <section class="panel param-panel" aria-labelledby="paramTitle">
+    <div class="panel-head">
+      <h2 id="paramTitle">流水线参数</h2>
+      <span class="hint" id="cfgState">加载中…</span>
+    </div>
+
+    <div class="field">
+      <label class="field-label">运行机器</label>
+      <div class="machine-seg" id="machineSeg" role="radiogroup" aria-label="选择 60T 或 40T"></div>
+      <p class="field-hint" id="machineHint">选择机器后自动带出该机的数据目录前缀</p>
+      <div class="env-tools">
+        <button type="button" id="btnEnvProbe" class="ghost small">检测环境</button>
+        <span class="hint" id="envStatus">检测该机器上可用的 Python 解释器</span>
+      </div>
+      <div class="env-panel" id="envPanel" hidden></div>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="checkError">check_error 品类ID <span class="req">*</span></label>
+      <textarea id="checkError" class="mono-input" rows="4" spellcheck="false"
+                placeholder="83,86,109,110,111,112"></textarea>
+      <div class="field-hint" id="idHint">逗号 / 分号 / 空格分隔，例如 83,86,109</div>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="dataDir">数据目录</label>
+      <div class="path-input">
+        <input id="dataDir" type="text" spellcheck="false" autocomplete="off"
+               placeholder="/home/nvidia/Documents/ffw/.../bin/TEST_xxx">
+        <button type="button" class="ghost small" data-paste="dataDir" title="粘贴剪贴板内容">粘贴</button>
+        <button type="button" class="ghost small" data-clear="dataDir" title="清空">✕</button>
+      </div>
+      <div class="field-hint" id="dataDirHint">可从第一页「数据目录」一键复制后粘贴到这里</div>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="outDir">输出目录</label>
+      <div class="path-input">
+        <input id="outDir" type="text" spellcheck="false" autocomplete="off"
+               placeholder="/home/nvidia/Documents/ffw/.../数据结果统计/analysis_output">
+        <button type="button" class="ghost small" data-paste="outDir" title="粘贴剪贴板内容">粘贴</button>
+        <button type="button" class="ghost small" data-clear="outDir" title="清空">✕</button>
+      </div>
+      <div class="field-hint" id="outDirHint">报告与统计数据写到这里，留空则用默认值</div>
+    </div>
+
+    <div class="field">
+      <label class="field-label">执行位置</label>
+      <div class="seg" id="whereSeg" role="radiogroup" aria-label="执行位置">
+        <button type="button" data-where="auto" class="active">自动</button>
+        <button type="button" data-where="local">仅本地</button>
+        <button type="button" data-where="remote">仅远端</button>
+      </div>
+      <p class="field-hint" id="whereHint">本机能访问数据目录就在本地跑，否则自动到所选机器上执行</p>
+    </div>
+
+    <details class="adv">
+      <summary>高级设置</summary>
+      <div class="adv-body">
+        <div class="field-row">
+          <div class="field">
+            <label class="field-label" for="address">子目录 address</label>
+            <input id="address" type="text" spellcheck="false">
+          </div>
+          <div class="field">
+            <label class="field-label" for="pinglei">品类名</label>
+            <input id="pinglei" type="text" spellcheck="false" placeholder="留空=数据目录名">
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label class="field-label" for="mode">MODE</label>
+            <select id="mode">
+              <option value="1">1 · 纯可见光</option>
+              <option value="2">2 · 纯高光谱</option>
+              <option value="3">3 · 高光谱中可见光</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="autoMode">AUTO_MODE</label>
+            <select id="autoMode">
+              <option value="0">0 · 手动单次</option>
+              <option value="1">1 · 自动遍历</option>
+              <option value="2">2 · 混合批量</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="pythonPath">解释器 python</label>
+          <input id="pythonPath" type="text" spellcheck="false"
+                 placeholder="留空 = 该机器默认解释器（远端 python3）">
+          <p class="field-hint" id="pythonHint">
+            指向已装好 pandas / openpyxl / pillow 的解释器，例如 miniforge 的 yolo26
+          </p>
+        </div>
+        <div class="field">
+          <label class="field-label" for="statRoot">统计根目录</label>
+          <input id="statRoot" type="text" spellcheck="false"
+                 placeholder="留空 = 数据目录/数据结果统计">
+        </div>
+        <div class="field">
+          <label class="field-label" for="xlsx">品类编码表 xlsx</label>
+          <input id="xlsx" type="text" spellcheck="false">
+        </div>
+        <div class="field">
+          <label class="field-label" for="sampleLimit">样例图上限</label>
+          <input id="sampleLimit" type="number" min="0" max="2000" step="10">
+        </div>
+      </div>
+    </details>
+
+    <div class="dep-warn" id="depWarn" hidden></div>
+
+    <div class="pkg-actions">
+      <button type="button" id="btnRun" class="primary">开始统计并生成报告</button>
+      <button type="button" id="btnStop" class="ghost danger" hidden>停止</button>
+    </div>
+    <div class="pkg-actions">
+      <button type="button" id="btnReport" class="ghost">仅生成报告</button>
+    </div>
+    <p class="foot-note" id="pathNote">
+      统计写入「数据目录/数据结果统计」，报告写入输出目录；60T 与 40T 各自独立产出，文件名带机器后缀。
+    </p>
+  </section>
+
+  <!-- 右：进度 + 日志 + 产物 -->
+  <div class="pipe-col">
+    <section class="panel flow-panel" aria-labelledby="flowTitle">
+      <div class="panel-head">
+        <h2 id="flowTitle">执行进度</h2>
+        <span class="hint" id="pipeState">空闲</span>
+      </div>
+      <ol id="pipeStages" class="stages" aria-label="流水线阶段"></ol>
+      <div class="pipe-meta" id="pipeMeta"></div>
+    </section>
+
+    <section class="panel log-panel" aria-labelledby="logTitle">
+      <div class="log-head">
+        <h3 id="logTitle">执行日志</h3>
+        <div class="log-tools">
+          <span class="hint" id="logCount">0 行</span>
+          <label class="check"><input type="checkbox" id="autoScroll" checked> 自动滚动</label>
+          <button type="button" id="btnCopyLog" class="ghost small">复制</button>
+          <button type="button" id="btnClearLog" class="ghost small">清空</button>
+        </div>
+      </div>
+      <pre id="pipeLog" class="log-console pipeline-log" aria-live="polite"
+           aria-label="流水线日志"></pre>
+    </section>
+
+    <section class="panel artifact-panel" aria-labelledby="artifactTitle">
+      <div class="panel-head">
+        <h2 id="artifactTitle">产物</h2>
+        <span class="hint" id="artifactHint">尚未生成报告</span>
+      </div>
+      <div class="sum-chips" id="sumChips"></div>
+      <div class="artifact-list" id="artifactList"></div>
+    </section>
+  </div>
+</main>
+
+<script src="/static/pipeline.js"></script>
+</body>
+</html>

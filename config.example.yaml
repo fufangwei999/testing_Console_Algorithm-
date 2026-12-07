@@ -1,0 +1,153 @@
+# ============================================================
+#  config.example.yaml —— 配置模板
+#  用法：cp config.example.yaml config.yaml   然后按实际情况改
+#  （config.yaml 已被 .gitignore 忽略，只提交本模板；字段详解见 README「配置详解」）
+# ============================================================
+
+# 源端开关：决定从哪套 servers.source.* 拉包（目标服务器固定走 SFTP）
+#   s3 / ftp / sftp / local
+transport: "s3"
+
+servers:
+  # ---------- 源端（只读，三选一 + local 自测）----------
+  source:
+    s3:
+      protocol: "s3"
+      endpoint: "http://s3.example.com"        # 也可以是 http://10.0.0.10:8333
+      # host_header: "s3.example.com"          # endpoint 改成裸 IP 时，网关按 Host 头路由，必须补
+      bucket: "algorithm-packages"
+      access_key: ""                           # 留空读环境变量 S3_ACCESS_KEY
+      secret_key: ""                           # 留空读环境变量 S3_SECRET_KEY
+      region: "us-east-1"                      # SeaweedFS/MinIO 不分区域，占位即可
+      verify: true                             # https 且自签证书时设 false
+      root: ""                                 # 桶内前缀；留空=桶根，例如 "packages/bottle-rgb"
+
+    ftp:
+      protocol: "ftp"
+      host: "10.0.0.21"
+      port: 21
+      user: "ftpreader"
+      password: ""
+      passive: true                            # 跨网段基本必须 true
+      root: "/packages/bottle-rgb"
+
+    sftp:
+      protocol: "sftp"
+      host: "10.0.0.20"
+      port: 22
+      user: "nvidia"
+      password: ""
+      key_file: ""                             # 也可用私钥，支持 "~/.ssh/id_rsa"
+      root: "/data/packages"
+
+    local:                                     # 自测用：把源当成本地目录
+      protocol: "local"
+      root: "/tmp/packages"
+
+  # ---------- 目标服务器（可多个，按顺序逐个分发）----------
+  targets:
+    - name: "B"                                # 页面上显示的目标名；CLI 用 -t B
+      note: "13.70-60T"                        # 仅界面显示（容量/机器标注），pipeline.machine_map 靠它识别
+      protocol: "sftp"
+      host: "192.168.13.70"
+      port: 22
+      user: "nvidia"
+      password: ""
+      key_file: ""                             # 与 password 二选一
+      paths:
+        landing: "/home/nvidia/Documents/ffw/xxx/tar"        # 原包落地目录；""=只分发不落包
+        ai_parent: "/home/nvidia/Documents/ffw/xxx/bin"      # 最终落地 <ai_parent>/Ai
+        lib: "/home/nvidia/Documents/ffw/xxx/build/lyzh"     # libai_service.so 的目标目录
+
+    - name: "C"
+      note: "8.240-40T"
+      protocol: "sftp"
+      host: "192.168.8.240"
+      port: 22
+      user: "nvidia"
+      password: ""
+      paths:
+        landing: "/home/nvidia/Documents/ffw/yyy/tar"
+        ai_parent: "/home/nvidia/Documents/ffw/yyy/bin"
+        lib: "/home/nvidia/Documents/ffw/yyy/build/lyzh"
+
+# ---------- 包名匹配 ----------
+match:
+  auto_ext: [".tar.gz", ".tar", ".tgz"]      # 只给主名时自动补这些后缀
+  fuzzy: true                                # 允许前缀/包含匹配
+  search_depth: 4                            # 源目录下钻层数（S3 上限 4，即 rel 中 "/" ≤ 4）
+  payload_root: "sorting_algorithm"          # 解压后先进入该子目录再找 Ai/lib
+  ai_dir_name: "Ai"                          # 产物里的 AI 目录名（大小写不敏感）
+  lib_dir_name: "lib"
+  so_name: "libai_service.so"
+  so_cleanup_glob: "libai_service.so*"       # lib 目录里先清掉的文件，只限于本库
+  payload_max_depth: 3
+  case_insensitive: true
+
+# ---------- 行为 ----------
+behavior:
+  confirm: true               # CLI 执行前打印清单等 y；Web 用页面上的「确认执行」
+  keep_bak_days: 2            # .bak 备份保留天数（按文件名时间戳判断）
+  sudo: false                 # 目标目录属主是登录用户就保持 false
+  sudo_fallback: true         # sudo 需要密码时降级为当前账号；false=直接报错
+  lock_hours: 2               # 锁文件超过该小时数视为残留
+  verify_sha256: true         # 传输后全量 sha256 校验（S3 会退化为大小校验）
+  retries: 3                  # 单文件传输失败重试次数
+  connect_timeout: 20
+
+# ---------- 本地工作区 ----------
+work:
+  dir: "_work"                # 下载/解压临时目录，结束后清理
+logs:
+  dir: "logs"                 # 每次部署的详细日志
+
+# ---------- Web 控制台 ----------
+web:
+  host: "0.0.0.0"             # 只本机就 127.0.0.1；局域网/公网用 0.0.0.0（务必设登录密码）
+  port: 8770
+
+  auth:
+    username: "admin"
+    password: "改成你的强密码"          # 与 password_sha256 二选一
+    password_sha256: ""                # python -c "import hashlib;print(hashlib.sha256(b'密码').hexdigest())"
+  session_days: 30                     # 「记住我」有效天数
+  secret_key: ""                       # 留空自动生成并保存到 .web_secret
+
+  access_token: ""                     # 可选：接口令牌（?token= 或 X-Auth-Token），空=不启用
+  allow_insecure: false                # 对外监听且无任何鉴权时是否放行（false=拒绝启动）
+
+  tls:
+    cert: ""                           # 例如 "_cert/web.crt"，与 key 一起配
+    key: ""                            # 例如 "_cert/web.key"
+    # 也可以启动时加 --self-signed 自动生成自签证书
+
+# ---------- 第二页：报告生成台 ----------
+pipeline:
+  python: ""                       # 本机执行时的解释器，留空=控制台自身 python
+  scripts_dir: "/home/nvidia/Documents/testing_bottle_pipline"
+  script_stat: "2_all算法单独品类统计_ffw迭代5.py"
+  script_report: "3_分析数据迭代16_HTML生成.py"
+
+  address: "00_output_pred_label_distribute_revised"
+  mode: 1                          # 1=纯可见光 2=纯高光谱 3=高光谱可见光
+  auto_mode: 0                     # 0=手动单次 1=自动遍历 2=混合批量
+  sample_image_limit: 100
+  auto_chain: true                 # 统计成功后自动接报告
+
+  category_xlsx: "/path/to/瓶子编码表.xlsx"
+  pinglei_name: ""                 # 输出品类目录名，留空=数据目录名
+
+  machine_map:                     # 页面上的机器代号 → targets[].name
+    "60T": "B"
+    "40T": "C"
+
+  remote_work_dir: "/tmp/ai_console_pipeline"   # 远端执行时脚本上传位置
+  remote_python: "python3"                      # 远端兜底解释器
+
+  machines:                        # 按机器覆盖默认值，只写要改的字段
+    "60T":
+      python: "/home/nvidia/miniforge3/envs/yolo26/bin/python"
+      category_xlsx: "/path/to/瓶子编码表.xlsx"
+    "40T":
+      python: "/home/nvidia/miniconda3/envs/testing_bottle_pipline/bin/python"
+      category_xlsx: ""

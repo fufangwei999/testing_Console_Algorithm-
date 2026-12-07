@@ -20,29 +20,39 @@ cwd 跨命令保留，多台服务器可以同时在各自终端里跑命令。
 """
 
 import argparse
+import base64
 import codecs
 import hashlib
 import hmac
+import importlib.util
 import json
 import logging
 import logging.handlers
+import mimetypes
 import os
 import posixpath
 import queue
 import re
 import secrets
+import select
 import shlex
+import shutil
+import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlencode
 
 import deploy_ai as core
 import deploy_lock
-from flask import Flask, Response, jsonify, redirect, request, send_from_directory
+from flask import (Flask, Response, jsonify, redirect, request, send_file,
+                   send_from_directory)
 from markupsafe import escape
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +63,15 @@ DEFAULT_CONFIG = os.environ.get("DEPLOY_CONFIG") or os.path.join(HERE, "config.y
 
 app = Flask(__name__, static_folder=None)
 TASKS: Dict[str, "Task"] = {}
+
+# 已完成任务保留策略：产物下载链接用 tid 做白名单，不能立刻删；
+# 但每个任务最多攒 2 万条事件，长期运行不回收会把内存吃满。
+TASK_TTL_SEC = 6 * 3600        # 结束超过 6 小时回收
+TASK_KEEP_MAX = 120            # 最多留 120 个任务（含运行中的）
+
+# 单次目录列举上限：超大目录（几千个 TEST_xxx）一次全量返回会让 JSON 和 DOM 都很重
+BROWSE_MAX = 2000
+
 
 # 部署锁：带租约。卡死的任务会在租约过期/长时间无进展后被回收，
 # 而不是让按钮一直显示“已有部署任务在执行”。
@@ -68,6 +87,10 @@ DEPLOY_LOCK = deploy_lock.DeployLock(
 )
 ETA = deploy_lock.EtaEstimator(
     os.path.join(HERE, "_logs", "deploy_times.json"), default_sec=600.0)
+
+# 正在执行的部署任务 id：首页切页面 / 换标签页回来后靠它接回事件流（继续看日志）。
+# 任务一结束就清空，避免前端接到已经结束的旧任务。
+DEPLOY_ACTIVE: Dict[str, Any] = {"task_id": ""}
 
 # ---------- 访问控制状态（由 main() 填充） ----------
 TOKEN_COOKIE = "ai_console_token"
@@ -256,6 +279,42 @@ class WebDeployer(core.Deployer):
         if s.get("bak"):
             out.append(f"备份 {len(s['bak'])} 个旧文件（*.bak.{self.tag}）")
         self.task.emit("log", level="INFO", msg="\n".join(out))
+        self._emit_result()
+
+    def _emit_result(self) -> None:
+        """给第二页用的数据目录地址：<目标 ai_parent>/<包目录名>。
+
+        包名去掉 .tar/.tar.gz 后缀就是目标机上的包目录名，与第二页脚本 2 的
+        target_folder 完全对应，用户复制后直接粘贴到第二页即可。
+        """
+        s = self.summary
+        base = posixpath.basename(str(s.get("package") or "").strip())
+        low = base.lower()
+        for ext in sorted(core.TAR_EXT, key=len, reverse=True):
+            if low.endswith(ext):
+                base = base[: -len(ext)]
+                break
+        targets_info = []
+        done = set(s.get("done") or [])
+        for t in self.targets:
+            # 只提示本次真正部署到的机器；done 为空（只落地/预演）时退回全量
+            if done and t.name not in done:
+                continue
+            data_dir = posixpath.join(t.ai_parent, base) if (t.ai_parent and base) else ""
+            targets_info.append({
+                "name": t.name,
+                "label": t.label(),
+                "note": t.note,
+                "host": t.conn.get("host"),
+                "ai_parent": t.ai_parent,
+                "landing": t.landing,
+                "data_dir": data_dir,
+                "out_dir": (posixpath.join(data_dir, "数据结果统计", "analysis_output")
+                            if data_dir else ""),
+            })
+        self.task.emit("result", package=str(s.get("package") or ""),
+                       dropped=list(s.get("dropped") or []),
+                       targets=targets_info)
 
     def _ask_choice(self, hits) -> Optional[int]:
         self.task.emit("choices", items=[
@@ -317,6 +376,9 @@ def run_deploy(task: Task, name: str, dry_run: bool, target: str = "",
             task.lease = None
         if rc == 0 and not dry_run:
             ETA.record(time.time() - started)
+        # 先摘掉「正在执行」标记再发 end：前端收到 end 后不会再被接回这个任务
+        if str(DEPLOY_ACTIVE.get("task_id") or "") == task.id:
+            DEPLOY_ACTIVE["task_id"] = ""
         task.finish(rc)
 
 
@@ -667,6 +729,686 @@ def list_packages(force: bool = False) -> List[dict]:
 
 
 # ============================================================
+# 第二页：报告生成台
+#
+# 浏览器只填 check_error 与地址；真正干活的是 pipeline_runner.py 子进程：
+#   本地可见数据目录 -> 本机 Popen
+#   本机看不到      -> SFTP 上传脚本到目标机(60T/B 或 40T/C)，SSH 执行并流式回读
+# 两个业务脚本保持原样，参数全部由 runner 注入。
+# ============================================================
+RUNNER = os.path.join(HERE, "pipeline_runner.py")
+
+PIPELINE_DEFAULTS: Dict[str, Any] = {
+    "python": "",
+    "scripts_dir": "/home/nvidia/Documents/testing_bottle_pipline",
+    "script_stat": "2_all算法单独品类统计_ffw迭代5.py",
+    "script_report": "3_分析数据迭代16_HTML生成.py",
+    "address": "00_output_pred_label_distribute_revised",
+    "mode": 1,
+    "auto_mode": 0,
+    "pinglei_name": "",
+    "package_name": "",
+    "category_xlsx": "",
+    "sample_image_limit": 100,
+    "auto_chain": True,
+    "remote_work_dir": "/tmp/ai_console_pipeline",
+    "remote_python": "python3",
+    "machine_map": {},
+    "machines": {},
+}
+
+PIPELINE_GUARD = threading.Lock()
+PIPELINE_STATE: Dict[str, Any] = {"task_id": "", "started": 0.0, "machine": ""}
+
+_PIPELINE_DEP_MODULES = {"pandas": "pandas", "openpyxl": "openpyxl", "PIL": "pillow"}
+_PIPELINE_ID_SPLIT = re.compile(r"[,;\s]+")
+
+
+def _pipeline_cfg() -> Dict[str, Any]:
+    """config.yaml 的 pipeline 段 + 内置默认，按文件 mtime 自动生效。"""
+    pcfg: Dict[str, Any] = {k: v for k, v in PIPELINE_DEFAULTS.items()}
+    raw: Dict[str, Any] = {}
+    try:
+        raw = _load_cfg().get("pipeline") or {}
+    except Exception:
+        raw = {}
+    if isinstance(raw, dict):
+        for key, val in raw.items():
+            if key in ("machines", "machine_map") and isinstance(val, dict):
+                merged = dict(pcfg.get(key) or {})
+                merged.update({str(k): v for k, v in val.items()})
+                pcfg[key] = merged
+            else:
+                pcfg[key] = val
+    pcfg["python"] = str(pcfg.get("python") or "").strip() or sys.executable
+    pcfg["remote_python"] = str(pcfg.get("remote_python") or "python3").strip() or "python3"
+    try:
+        pcfg["mode"] = int(pcfg.get("mode") or 1)
+        pcfg["auto_mode"] = int(pcfg.get("auto_mode") or 0)
+        pcfg["sample_image_limit"] = int(pcfg.get("sample_image_limit") or 100)
+    except (TypeError, ValueError):
+        pcfg["mode"], pcfg["auto_mode"], pcfg["sample_image_limit"] = 1, 0, 100
+    return pcfg
+
+
+def _pipeline_machines(pcfg: Optional[dict] = None) -> List[dict]:
+    """60T / 40T 机器清单：代号取自 pipeline.machine_map，连接信息取自 targets。"""
+    pcfg = pcfg or _pipeline_cfg()
+    try:
+        targets = _targets()
+    except core.DeployError:
+        targets = []
+    by_name = {t.name: t for t in targets}
+    overrides = pcfg.get("machines") or {}
+    mapping = pcfg.get("machine_map") or {}
+
+    # machine_map 没配（或配的目标不存在）时，用 targets 顺序兜底，tag 取 note 里的 60T/40T
+    pairs: List[Any] = [(str(tag), str(name)) for tag, name in mapping.items()
+                        if str(name) in by_name]
+    if not pairs:
+        for t in targets:
+            note = str(t.note or "")
+            tag = "60T" if "60T" in note else ("40T" if "40T" in note else t.name)
+            pairs.append((tag, t.name))
+
+    out: List[dict] = []
+    for tag, tname in pairs:
+        t = by_name.get(tname)
+        if t is None:
+            continue
+        ov = overrides.get(tag) or {}
+        pkg = str(ov.get("package_name") or pcfg.get("package_name") or "").strip()
+        ai_parent = str(t.ai_parent or "")
+        data_dir = posixpath.join(ai_parent, pkg) if (ai_parent and pkg) else ""
+        out.append({
+            "tag": tag,
+            "target": t.name,
+            "label": f"{tag} · {t.name}",
+            "note": t.note or "",
+            "host": t.conn.get("host"),
+            "port": t.conn.get("port", 22),
+            "user": t.conn.get("user"),
+            "ai_parent": ai_parent,
+            "landing": t.landing or "",
+            "package_name": pkg,
+            "python": str(ov.get("python") or pcfg.get("remote_python") or "python3"),
+            "category_xlsx": str(ov.get("category_xlsx") or pcfg.get("category_xlsx") or ""),
+            "pinglei_name": str(ov.get("pinglei_name") or pcfg.get("pinglei_name") or ""),
+            "data_dir": data_dir,
+            "out_dir": (posixpath.join(data_dir, "数据结果统计", "analysis_output")
+                        if data_dir else ""),
+        })
+    return out
+
+
+_DEP_CACHE: Dict[Any, Any] = {}
+
+
+def _pipeline_deps(pcfg: Optional[dict] = None) -> Dict[str, bool]:
+    """流水线解释器（pipeline.python）里报告依赖是否齐全。
+
+    注意：不能只查控制台进程自己的解释器 —— 控制台可能跑在系统 python 上，
+    而实际执行用的是配置里指向的 miniforge/conda 环境。
+    """
+    pcfg = pcfg or _pipeline_cfg()
+    py = str(pcfg.get("python") or sys.executable)
+    now = time.time()
+    cached = _DEP_CACHE.get(py)
+    if cached and now - float(cached[0]) < _ENV_CACHE_TTL:
+        return dict(cached[1])
+    info = _probe_env(py)
+    deps = {mod: bool((info.get("deps") or {}).get(mod)) for mod in _PIPELINE_DEP_MODULES}
+    _DEP_CACHE[py] = (now, deps)
+    return deps
+
+
+def _pipeline_busy() -> Optional[dict]:
+    with PIPELINE_GUARD:
+        tid = str(PIPELINE_STATE.get("task_id") or "")
+        if not tid:
+            return None
+        task = TASKS.get(tid)
+        if task is not None and not task.done:
+            return {"task_id": tid, "machine": PIPELINE_STATE.get("machine") or "",
+                    "running_sec": int(time.time() - float(PIPELINE_STATE.get("started") or 0))}
+        PIPELINE_STATE.update(task_id="", started=0.0, machine="")
+        return None
+
+
+def _pipeline_claim(task_id: str, machine: str) -> None:
+    with PIPELINE_GUARD:
+        PIPELINE_STATE.update(task_id=task_id, machine=machine, started=time.time())
+
+
+def _pipeline_release(task_id: str) -> None:
+    with PIPELINE_GUARD:
+        if PIPELINE_STATE.get("task_id") == task_id:
+            PIPELINE_STATE.update(task_id="", started=0.0, machine="")
+
+
+def _pipeline_args(req: dict, stat_script: str, report_script: str) -> List[str]:
+    """拼 runner 参数（本地/远端共用，脚本路径由调用方给）。"""
+    return [
+        "--stage", req["stage"],
+        "--stat-script", stat_script,
+        "--report-script", report_script,
+        "--data-dir", req["data_dir"],
+        "--stat-root", req["stat_root"],
+        "--out-dir", req["out_dir"],
+        "--address", req["address"],
+        "--check-error", req["check_error"],
+        "--mode", str(req["mode"]),
+        "--auto-mode", str(req["auto_mode"]),
+        "--pinglei-name", req["pinglei_name"],
+        "--category-xlsx", req["category_xlsx"],
+        "--sample-limit", str(req["sample_image_limit"]),
+        "--machine-label", req["machine_label"],
+    ]
+
+
+def _pipeline_emit_artifact(task: Task, item: dict, meta: dict) -> None:
+    """记录产物并给出打开/下载地址（远端文件的读取也走同一接口）。"""
+    path = str(item.get("path") or "")
+    if not path:
+        return
+    store = getattr(task, "pipeline", None)
+    if not isinstance(store, dict):
+        return
+    query = {
+        "tid": task.id,
+        "path": path,
+        "machine": meta.get("machine") or "",
+        "remote": "1" if meta.get("remote") else "0",
+    }
+    open_url = "/api/pipeline/report?" + urlencode(query)
+    art = {
+        "name": str(item.get("name") or posixpath.basename(path)),
+        "path": path,
+        "kind": str(item.get("kind") or "file"),
+        "machine": meta.get("machine") or "",
+        "machine_tag": meta.get("tag") or "",
+        "target": meta.get("target") or "",
+        "remote": bool(meta.get("remote")),
+        "open_url": open_url,
+        "download_url": open_url + "&download=1",
+    }
+    store.setdefault("artifacts", []).append(art)
+    task.emit("artifact", **art)
+
+
+def _pipeline_consume(task: Task, line: str, meta: dict) -> None:
+    """解析 runner 的一行输出：阶段标记 / 产物 / 摘要 / 普通日志。"""
+    text = _ANSI.sub("", line).rstrip("\r")
+    if not text.strip():
+        return
+    if text.startswith("__PHASE__:"):
+        task.emit("phase", phase=text.split(":", 1)[1].strip(), src=meta.get("src", ""))
+        return
+    if text.startswith("__ARTIFACT__:"):
+        try:
+            item = json.loads(text.split(":", 1)[1])
+        except (ValueError, IndexError):
+            return
+        if isinstance(item, dict):
+            _pipeline_emit_artifact(task, item, meta)
+        return
+    if text.startswith("__SUMMARY__:"):
+        try:
+            counts = json.loads(text.split(":", 1)[1])
+        except (ValueError, IndexError):
+            return
+        if isinstance(counts, dict):
+            task.emit("summary", counts=counts, machine=meta.get("machine") or "")
+        return
+
+    # 只按明确的错误标记判级，避免 check_error 这类字段名被误判成 ERROR
+    low = text.lower()
+    stripped = text.lstrip()
+    if ("[错误]" in text or stripped.startswith("错误") or "traceback" in low
+            or low.startswith("error") or " error:" in low):
+        level = "ERROR"
+    elif "[警告]" in text or stripped.startswith("警告") or " warning" in low:
+        level = "WARNING"
+    else:
+        level = "INFO"
+    task.emit("log", level=level, msg=text, src=meta.get("src", ""))
+
+
+def _pipeline_kill_local(task: Task) -> None:
+    """结束本地 runner 进程组（runner 里还可能拉起别的进程）。"""
+    pid = int(getattr(task, "pipeline_pid", 0) or 0)
+    if not pid:
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except Exception:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+
+
+def _pipeline_pump(task: Task, stream, meta: dict) -> None:
+    """逐行转发子进程输出；同时响应停止请求。"""
+    fd = stream.fileno()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    buf = ""
+    try:
+        while True:
+            if task.stop_flag:
+                _pipeline_kill_local(task)
+                break
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.5)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += decoder.decode(chunk)
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                _pipeline_consume(task, line, meta)
+    finally:
+        buf += decoder.decode(b"", True)
+        if buf.strip():
+            _pipeline_consume(task, buf, meta)
+
+
+def _pipeline_run_local(task: Task, req: dict, pcfg: dict) -> int:
+    scripts = Path(str(pcfg["scripts_dir"]))
+    python = str(req.get("python") or pcfg.get("python") or sys.executable)
+    cmd = [python, "-u", RUNNER] + _pipeline_args(
+        req,
+        str(scripts / str(pcfg["script_stat"])),
+        str(scripts / str(pcfg["script_report"])),
+    )
+    meta = {"src": "本地", "machine": req["machine_label"], "tag": req["machine"],
+            "target": req["target"], "remote": False}
+    task.emit("log", level="INFO", src="本地", msg=f"[本地] 解释器: {python}")
+    task.emit("log", level="INFO", src="本地",
+              msg="[本地] " + " ".join(shlex.quote(c) for c in cmd))
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    # 编辑器/IDE 塞进来的 PYTHONPATH 与 ~/.local 的包会污染目标环境，这里一律隔离
+    env.pop("PYTHONPATH", None)
+    env["PYTHONNOUSERSITE"] = "1"
+    cwd = str(scripts) if scripts.is_dir() else HERE
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, env=env, shell=False,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    task.pipeline_pid = proc.pid
+    try:
+        assert proc.stdout is not None
+        _pipeline_pump(task, proc.stdout, meta)
+        try:
+            return proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            _pipeline_kill_local(task)
+            return -1
+    finally:
+        task.pipeline_pid = 0
+        try:
+            if proc.poll() is None:
+                _pipeline_kill_local(task)
+        except Exception:
+            pass
+
+
+def _pipeline_remote_python(pcfg: dict) -> str:
+    return str(pcfg.get("remote_python") or "python3")
+
+
+# ---------- 解释器：校验 / 选择 / 探测 ----------
+_PY_NAME_RE = re.compile(r"^python(\d+(\.\d+)*)?$")
+_PY_BAD_CHARS = set(" \t\r\n;&|$`<>(){}[]*?!#\\'\"")
+
+
+def _pipeline_python_ok(value: str) -> bool:
+    """解释器只允许绝对路径或 python / python3 / python3.x，拒绝 shell 元字符。"""
+    val = str(value or "").strip()
+    if not val:
+        return True
+    if val.startswith("/"):
+        return not (set(val) & _PY_BAD_CHARS) and ".." not in val
+    return bool(_PY_NAME_RE.match(val))
+
+
+def _pipeline_pick_python(body_py: str, machine: Optional[dict], pcfg: dict,
+                          remote: bool) -> str:
+    """优先级：页面传入 > 该机器配置 > 兜底解释器。"""
+    fallback = pcfg.get("remote_python") if remote else pcfg.get("python")
+    for cand in (body_py, (machine or {}).get("python"), fallback):
+        val = str(cand or "").strip()
+        if val:
+            return val
+    return "python3" if remote else sys.executable
+
+
+_ENV_CACHE: Dict[Any, Any] = {}
+_ENV_CACHE_TTL = 60.0
+_ENV_PROBE_PY = (
+    "import json,sys\n"
+    "r={'python':sys.executable,'version':sys.version.split()[0],"
+    "'deps':{},'missing':[]}\n"
+    "for m in ('pandas','openpyxl','PIL'):\n"
+    "    try:\n"
+    "        mod=__import__(m)\n"
+    "        r['deps'][m]=getattr(mod,'__version__','?')\n"
+    "    except Exception:\n"
+    "        r['missing'].append(m)\n"
+    "print('__ENV__'+json.dumps(r))\n"
+)
+
+
+def _probe_env(python: str, timeout: float = 8.0) -> dict:
+    """跑一次 `python -c` 看版本与三个依赖；解释器本身不存在时 exists=False。"""
+    py = str(python or "").strip()
+    if not py:
+        return {"python": "", "exists": False, "ok": False, "error": "未指定解释器"}
+    if "/" in py and not os.path.isfile(py):
+        return {"python": py, "exists": False, "ok": False, "error": "解释器不存在"}
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        proc = subprocess.run([py, "-c", _ENV_PROBE_PY], capture_output=True,
+                              timeout=timeout, env=env)
+        out = (proc.stdout or b"").decode("utf-8", "replace")
+        line = next((ln for ln in out.splitlines() if ln.startswith("__ENV__")), "")
+        if not line:
+            err = (proc.stderr or b"").decode("utf-8", "replace").strip() or "无法运行"
+            return {"python": py, "exists": True, "ok": False, "error": err[:140]}
+        info = json.loads(line[len("__ENV__"):])
+        info["exists"] = True
+        info["ok"] = not info.get("missing")
+        info["error"] = "" if info["ok"] else "缺依赖: " + "、".join(info["missing"])
+        return info
+    except subprocess.TimeoutExpired:
+        return {"python": py, "exists": True, "ok": False, "error": "探测超时"}
+    except Exception as e:
+        return {"python": py, "exists": True, "ok": False, "error": str(e)[:140]}
+
+
+def _local_env_candidates(extra: str = "") -> List[str]:
+    """本机候选：指定项、~/.venv、各 conda 发行版 envs、项目里的 .venv、系统 python。"""
+    cands: List[str] = []
+
+    def add(p: str) -> None:
+        p = str(p or "").strip()
+        if p and p not in cands:
+            cands.append(p)
+
+    add(extra)
+    home = os.path.expanduser("~")
+    add(os.path.join(home, ".venv", "bin", "python"))
+    for root in ("miniforge3", "miniconda3", "anaconda3", "mambaforge"):
+        envs = os.path.join(home, root, "envs")
+        if not os.path.isdir(envs):
+            continue
+        try:
+            names = sorted(n for n in os.listdir(envs) if not n.startswith("."))[:20]
+        except OSError:
+            continue
+        for name in names:
+            add(os.path.join(envs, name, "bin", "python"))
+
+    # 项目内的 .venv（限深、跳过隐藏目录，避免全盘扫描）
+    def add_venvs_under(root: str, max_depth: int = 6, limit: int = 8) -> None:
+        root = os.path.abspath(root)
+        if not os.path.isdir(root):
+            return
+        base_depth = root.rstrip("/").count("/")
+        found = 0
+        for dirpath, dirnames, _files in os.walk(root):
+            depth = dirpath.rstrip("/").count("/") - base_depth
+            if depth > max_depth:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [d for d in dirnames
+                           if not d.startswith(".") or d == ".venv"]
+            if os.path.basename(dirpath) == ".venv":
+                add(os.path.join(dirpath, "bin", "python"))
+                dirnames[:] = []
+                found += 1
+                if found >= limit:
+                    return
+
+    add_venvs_under(os.path.join(home, "Documents"))
+    add_venvs_under(home, max_depth=4, limit=4)
+    add(shutil.which("python3") or "")
+    add(shutil.which("python") or "")
+    return cands
+
+
+_REMOTE_ENV_SH = r'''
+export PATH="$HOME/.local/bin:$PATH"
+{
+  echo "@@EXTRA@@"
+  echo "$HOME/.venv/bin/python"
+  ls -1d "$HOME"/miniforge3/envs/*/bin/python "$HOME"/miniconda3/envs/*/bin/python \
+         "$HOME"/anaconda3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python 2>/dev/null
+  find "$HOME" -maxdepth 7 -type d -name .venv 2>/dev/null | head -8 | sed 's|$|/bin/python|'
+  command -v python3 2>/dev/null
+  command -v python 2>/dev/null
+} | sed '/^$/d' | awk '!seen[$0]++' | while IFS= read -r p; do
+  if [ ! -x "$p" ]; then
+    printf '%s\n' "__CAND__${p}|0"
+    continue
+  fi
+  PROBE="$(printf '%s' "@@PROBE_B64@@" | base64 -d 2>/dev/null)"
+  out=$(timeout 8 "$p" -c "$PROBE" 2>/dev/null | grep '^__ENV__' | head -1)
+  printf '%s\n' "__CAND__${p}|1|${out}"
+done
+'''
+
+
+def _remote_env_candidates(machine: dict, extra: str = "") -> List[dict]:
+    """在目标机上一次性扫描候选解释器并逐个探测（只读）。"""
+    tgt = _target(machine["target"])
+    tr = core.SFTPTransport(dict(tgt.conn), sudo=False, timeout=15)
+    tr.connect()
+    tr.keepalive(30)
+    try:
+        # 探测代码用 base64 传输，避免 shell 引号/换行转义问题
+        probe_b64 = base64.b64encode(_ENV_PROBE_PY.encode("utf-8")).decode("ascii")
+        script = (_REMOTE_ENV_SH
+                  .replace("@@EXTRA@@", str(extra or "").replace("\n", " "))
+                  .replace("@@PROBE_B64@@", probe_b64))
+        chan = tr.open_exec(script)
+        chan.settimeout(40)
+        buf = b""
+        while True:
+            try:
+                data = chan.recv(65536)
+            except Exception:
+                break
+            if not data:
+                break
+            buf += data
+        text = buf.decode("utf-8", "replace")
+    finally:
+        try:
+            tr.close()
+        except Exception:
+            pass
+
+    out: List[dict] = []
+    for line in text.splitlines():
+        if not line.startswith("__CAND__"):
+            continue
+        body = line[len("__CAND__"):]
+        py, _, rest = body.partition("|")
+        exists = rest.startswith("1")
+        if not exists:
+            out.append({"python": py, "exists": False, "ok": False, "error": "解释器不存在"})
+            continue
+        payload = ""
+        if "|" in rest:
+            payload = rest.split("|", 1)[1].strip()
+        if payload.startswith("__ENV__"):
+            try:
+                info = json.loads(payload[len("__ENV__"):])
+                info["exists"] = True
+                info["ok"] = not info.get("missing")
+                info["error"] = "" if info["ok"] else "缺依赖: " + "、".join(info["missing"])
+                out.append(info)
+                continue
+            except ValueError:
+                pass
+        out.append({"python": py, "exists": True, "ok": False, "error": "探测失败"})
+    return out
+
+
+def _pipeline_run_remote(task: Task, req: dict, pcfg: dict) -> int:
+    """上传 runner + 两个脚本到目标机，SSH 执行并流式回读。"""
+    scripts = Path(str(pcfg["scripts_dir"]))
+    tgt = _target(req["target"])
+    workdir = posixpath.join(str(pcfg.get("remote_work_dir") or "/tmp/ai_console_pipeline"),
+                             task.id)
+    meta = {"src": f"远端 {req['machine_label']}", "machine": req["machine_label"],
+            "tag": req["machine"], "target": req["target"], "remote": True}
+
+    tr = core.SFTPTransport(dict(tgt.conn), sudo=False, timeout=20)
+    task.emit("log", level="INFO", src="本地",
+              msg=f"[远端] 连接 {tgt.label()} {tgt.conn.get('host')} ...")
+    tr.connect()
+    tr.keepalive(30)
+    try:
+        tr.makedirs(workdir)
+        uploads: List[tuple] = [
+            (RUNNER, "pipeline_runner.py"),
+            (str(scripts / str(pcfg["script_stat"])), posixpath.basename(str(pcfg["script_stat"]))),
+            (str(scripts / str(pcfg["script_report"])), posixpath.basename(str(pcfg["script_report"]))),
+        ]
+        # 品类表在本机能读到就一起传过去，远端路径由 runner 使用（远端已有则跳过上传）
+        xlsx_local = Path(req["category_xlsx"])
+        xlsx_remote = req["category_xlsx"]
+        if req["category_xlsx"] and xlsx_local.is_file():
+            xlsx_remote = posixpath.join(workdir, xlsx_local.name)
+            uploads.append((str(xlsx_local), xlsx_local.name))
+
+        for local_path, name in uploads:
+            if not os.path.isfile(local_path):
+                raise core.DeployError(f"待上传文件不存在: {local_path}", core.EXIT_CONFIG)
+            task.emit("log", level="INFO", src=meta["src"],
+                      msg=f"上传 {name} -> {posixpath.join(workdir, name)}")
+            tr.put(local_path, posixpath.join(workdir, name))
+
+        remote_args = _pipeline_args(
+            dict(req, category_xlsx=xlsx_remote),
+            posixpath.join(workdir, posixpath.basename(str(pcfg["script_stat"]))),
+            posixpath.join(workdir, posixpath.basename(str(pcfg["script_report"]))),
+        )
+        py = str(req.get("python") or _pipeline_remote_python(pcfg))
+        cmd = (f"cd {shlex.quote(workdir)} && "
+               f"{shlex.quote(py)} -u pipeline_runner.py "
+               + " ".join(shlex.quote(a) for a in remote_args))
+        task.emit("log", level="INFO", src=meta["src"], msg=f"[远端] 解释器: {py}")
+        task.emit("log", level="INFO", src=meta["src"], msg="[远端] " + cmd)
+
+        inc = codecs.getincrementaldecoder("utf-8")("replace")
+        buf = ""
+        chan = tr.open_exec(cmd)
+        task.chan = chan
+        chan.settimeout(0.5)
+        stopped = False
+        try:
+            while True:
+                if task.stop_flag:
+                    stopped = True
+                    break
+                try:
+                    data = chan.recv(65536)
+                except socket.timeout:
+                    continue
+                except EOFError:
+                    break
+                except Exception:
+                    if task.stop_flag:
+                        stopped = True
+                    break
+                if not data:
+                    break
+                buf += inc.decode(data)
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    _pipeline_consume(task, line, meta)
+            buf += inc.decode(b"", True)
+            if buf.strip():
+                _pipeline_consume(task, buf, meta)
+
+            rc = -1
+            if not stopped:
+                try:
+                    if chan.status_event.wait(5.0):
+                        rc = chan.recv_exit_status()
+                except Exception:
+                    rc = -1
+            if stopped:
+                task.emit("log", level="WARNING", src=meta["src"], msg="已请求停止，正在结束远端进程")
+                try:
+                    kill = tr.open_exec(f"pkill -f {shlex.quote(task.id)} || true")
+                    kill.settimeout(0.5)
+                    kill.close()
+                except Exception:
+                    pass
+                rc = 130
+            return rc
+        finally:
+            task.chan = None
+            try:
+                chan.close()
+            except Exception:
+                pass
+    finally:
+        try:
+            tr.close()
+        except Exception:
+            pass
+
+
+def _pipeline_thread(task: Task, req: dict, pcfg: dict) -> None:
+    rc = 99
+    try:
+        local_ok = os.path.isdir(req["data_dir"])
+        where = req["where"]
+        if where == "remote" or (where == "auto" and not local_ok):
+            if where == "auto":
+                task.emit("log", level="INFO", src="本地",
+                          msg=f"[自动] 本机看不到数据目录 {req['data_dir']}，"
+                              f"改在 {req['machine_label']} 上执行")
+            rc = _pipeline_run_remote(task, req, pcfg)
+        else:
+            rc = _pipeline_run_local(task, req, pcfg)
+            if rc != 0 and where == "auto" and not task.stop_flag:
+                task.emit("log", level="WARNING", src="本地",
+                          msg="[自动] 本地执行失败，改为在远端重试一次")
+                # 上一轮留下的失败产物不要带进远端结果
+                if isinstance(getattr(task, "pipeline", None), dict):
+                    task.pipeline["artifacts"] = []
+                rc = _pipeline_run_remote(task, req, pcfg)
+    except core.DeployError as e:
+        task.emit("log", level="ERROR", src="本地", msg=str(e))
+        rc = e.code
+    except Exception as e:                       # 兜底，避免线程静默死掉
+        task.emit("log", level="ERROR", src="本地", msg=f"未捕获异常: {e}")
+        rc = 99
+    finally:
+        if task.stop_flag and rc == 0:
+            rc = 130
+        _pipeline_release(task.id)
+        task.finish(rc)
+
+
+# ============================================================
 # 访问控制：账号密码登录（浏览器可记住） + 接口令牌
 # 终端 = 服务器B 的远程 shell，公网开放必须启用其中一种
 # ============================================================
@@ -800,6 +1542,12 @@ def static_files(fname: str):
     return send_from_directory(WEB_DIR, fname)
 
 
+@app.get("/pipeline")
+def pipeline_page():
+    """第二页：报告生成台（与首页共用同一套登录鉴权）。"""
+    return send_from_directory(WEB_DIR, "pipeline.html")
+
+
 @app.get("/api/config")
 def api_config():
     req = request.args.get("config", DEFAULT_CONFIG)
@@ -874,6 +1622,47 @@ TEST_CMDS = ("./mainCalPercision", "./lyzh_test_execute")
 TEST_ETA = 900.0        # 倒计时基准，到点后回落到租约时间
 
 
+def _prune_tasks() -> int:
+    """回收已结束的旧任务，防止 TASKS 无限增长（每个任务最多 2 万条事件）。
+
+    只删 done 的任务；运行中的永远保留。产物下载靠 tid 白名单，
+    所以 TTL 给得比较宽（6 小时），超量时再按时间从旧到新补删。
+    """
+    now = time.time()
+    done = [(t.created, tid) for tid, t in TASKS.items() if t.done]
+    drop = {tid for created, tid in done if now - created > TASK_TTL_SEC}
+    left = len(TASKS) - len(drop)
+    if left > TASK_KEEP_MAX:
+        for _created, tid in sorted(done):
+            if left <= TASK_KEEP_MAX:
+                break
+            if tid in drop:
+                continue
+            drop.add(tid)
+            left -= 1
+    for tid in drop:
+        TASKS.pop(tid, None)
+        if str(DEPLOY_ACTIVE.get("task_id") or "") == tid:
+            DEPLOY_ACTIVE["task_id"] = ""
+    return len(drop)
+
+
+def _deploy_active() -> Optional[dict]:
+    """当前正在跑的部署任务（没有则 None）：给首页接回日志流用。"""
+    tid = str(DEPLOY_ACTIVE.get("task_id") or "")
+    if not tid:
+        return None
+    task = TASKS.get(tid)
+    if task is not None and not task.done:
+        return {
+            "task_id": tid,
+            "title": task.title,
+            "running_sec": int(max(0.0, time.time() - task.created)),
+        }
+    DEPLOY_ACTIVE["task_id"] = ""     # 已经结束/被清理，别再让前端接
+    return None
+
+
 def _busy_text(info: Dict[str, Any]) -> str:
     who = info.get("owner") or "其他用户"
     res = str(info.get("resource") or "")
@@ -918,7 +1707,9 @@ def api_deploy():
 
     lease = deploy_lock.Lease(DEPLOY_LOCK, resources, task.id, info["fencing"])
     task.lease = lease
+    _prune_tasks()
     TASKS[task.id] = task
+    DEPLOY_ACTIVE["task_id"] = task.id     # 供首页切页面回来后接回日志流
     th = threading.Thread(target=run_deploy, args=(task, name, dry, target, lease),
                           daemon=True)
     DEPLOY_LOCK.attach_thread(task.id, th)
@@ -931,8 +1722,12 @@ def api_deploy():
 
 @app.get("/api/deploy/status")
 def api_deploy_status():
-    """当前占用的部署锁 + 预计时长，供多网页同步按钮状态。"""
-    return jsonify(ok=True, busy=DEPLOY_LOCK.status(),
+    """当前占用的部署锁 + 预计时长，供多网页同步按钮状态。
+
+    deploy 字段给首页用：从报告台切回来时若部署还在跑，
+    前端据此接回 /api/stream/<tid>，日志与进度继续（而不是停在切走那一刻）。
+    """
+    return jsonify(ok=True, busy=DEPLOY_LOCK.status(), deploy=_deploy_active(),
                    eta_sec=int(ETA.estimate()), server_time=time.time())
 
 
@@ -951,6 +1746,8 @@ def api_deploy_force():
     )
     if rec is None:
         return jsonify(ok=False, error="没有正在执行的部署任务"), 404
+    if task_id and str(DEPLOY_ACTIVE.get("task_id") or "") == task_id:
+        DEPLOY_ACTIVE["task_id"] = ""      # 强制结束：别再让页面接回这个任务
     return jsonify(ok=True, released=rec)
 
 
@@ -1013,6 +1810,7 @@ def api_exec():
             return jsonify(ok=False, code="BUSY", error=_busy_text(held[0]),
                            busy=held[0]), 409
 
+    _prune_tasks()
     TASKS[task.id] = task
 
     if not is_test:
@@ -1080,8 +1878,12 @@ def api_browse():
         term.reset()
         return jsonify(ok=False, error=str(e)), 200
     entries.sort(key=lambda x: (not x["dir"], x["name"].lower()))
+    total = len(entries)
+    if total > BROWSE_MAX:
+        entries = entries[:BROWSE_MAX]      # 优先保留目录，其次文件名序
     return jsonify(ok=True, path=want, base=term.base, cwd=term.cwd,
-                   target=term.name, items=entries)
+                   target=term.name, items=entries, total=total,
+                   truncated=total > BROWSE_MAX)
 
 
 def _probe_candidates(term, cwd: str, rel: str) -> List[str]:
@@ -1149,6 +1951,352 @@ def api_quick_probe():
                        items=items[:300], tried=tried)
 
     return jsonify(ok=False, error=last or "未找到该目录", tried=tried), 200
+
+
+# ============================================================
+# 第二页接口：报告生成台
+# ============================================================
+PIPELINE_STAGES = [
+    ("check", "自检"),
+    ("stat", "统计整理"),
+    ("report", "生成报告"),
+    ("done", "完成"),
+]
+
+
+@app.get("/api/pipeline/config")
+def api_pipeline_config():
+    pcfg = _pipeline_cfg()
+    deps = _pipeline_deps(pcfg)
+    local_env = _probe_env(str(pcfg.get("python") or sys.executable))
+    return jsonify(
+        ok=True,
+        machines=_pipeline_machines(pcfg),
+        stages=PIPELINE_STAGES,
+        defaults={
+            "address": pcfg["address"],
+            "mode": pcfg["mode"],
+            "auto_mode": pcfg["auto_mode"],
+            "sample_image_limit": pcfg["sample_image_limit"],
+            "pinglei_name": pcfg["pinglei_name"],
+            "category_xlsx": pcfg["category_xlsx"],
+            "scripts_dir": pcfg["scripts_dir"],
+            "python": pcfg["python"],
+            "remote_python": pcfg["remote_python"],
+            "auto_chain": bool(pcfg.get("auto_chain")),
+        },
+        deps={mod: {"ok": ok, "package": _PIPELINE_DEP_MODULES[mod]}
+              for mod, ok in deps.items()},
+        missing=[_PIPELINE_DEP_MODULES[m] for m, ok in deps.items() if not ok],
+        local_env=local_env,
+        local_python=str(pcfg.get("python") or sys.executable),
+        busy=_pipeline_busy(),
+    )
+
+
+@app.get("/api/pipeline/env")
+def api_pipeline_env():
+    """探测候选解释器（本机或目标机），返回版本与依赖，供页面推荐/一键采用。"""
+    tag = (request.args.get("machine") or "").strip()
+    extra = (request.args.get("python") or "").strip()
+    source = "local" if (request.args.get("source") or "") == "local" else "remote"
+    refresh = request.args.get("refresh") == "1"
+
+    machine = next((m for m in _pipeline_machines() if m["tag"] == tag), None)
+    if machine is None:
+        return jsonify(ok=False, error="请选择 60T / 40T 机器"), 400
+    if extra and not _pipeline_python_ok(extra):
+        return jsonify(ok=False, error="解释器路径不合法（只允许绝对路径或 python3）"), 400
+
+    key = (machine["target"], source, extra)
+    now = time.time()
+    cached = _ENV_CACHE.get(key)
+    if cached and not refresh and now - float(cached[0]) < _ENV_CACHE_TTL:
+        payload = dict(cached[1])
+        payload["cached"] = True
+        return jsonify(ok=True, **payload)
+
+    try:
+        if source == "local":
+            cands = [_probe_env(p) for p in _local_env_candidates(extra)]
+        else:
+            cands = _remote_env_candidates(machine, extra)
+    except core.DeployError as e:
+        return jsonify(ok=False, error=str(e)), 502
+    except Exception as e:
+        return jsonify(ok=False, error=f"探测失败: {e}"), 500
+
+    # 去重 + 排序：推荐的（机器配置且可用）在最前，可用的其次
+    uniq: Dict[str, dict] = {}
+    for it in cands:
+        p = str(it.get("python") or "")
+        if not p:
+            continue
+        if p not in uniq or (it.get("ok") and not uniq[p].get("ok")):
+            uniq[p] = it
+    items = list(uniq.values())
+    pref = str((machine or {}).get("python") or _pipeline_cfg().get("remote_python") or "")
+    recommended = ""
+    for it in items:
+        if it.get("ok") and it["python"] == pref:
+            recommended = it["python"]
+            break
+    if not recommended:
+        recommended = next((it["python"] for it in items if it.get("ok")),
+                           next((it["python"] for it in items if it["python"] == extra), ""))
+    items.sort(key=lambda it: (not it.get("ok"), it["python"] != recommended,
+                               not it.get("exists"), it["python"]))
+
+    payload = {
+        "machine": machine["tag"],
+        "target": machine["target"],
+        "label": machine["label"],
+        "source": source,
+        "requested": extra,
+        "python": extra or pref,
+        "recommended": recommended,
+        "candidates": items,
+    }
+    _ENV_CACHE[key] = (now, payload)
+    return jsonify(ok=True, cached=False, **payload)
+
+
+@app.post("/api/pipeline/run")
+def api_pipeline_run():
+    body = request.get_json(silent=True) or {}
+    pcfg = _pipeline_cfg()
+
+    stage = str(body.get("stage") or "all").strip().lower()
+    if stage not in ("all", "stat", "report"):
+        return jsonify(ok=False, error="stage 只能是 all / stat / report"), 400
+
+    raw_ids = str(body.get("check_error") or "").strip()
+    ids = [x for x in _PIPELINE_ID_SPLIT.split(raw_ids) if x]
+    if stage != "report":
+        if not ids:
+            return jsonify(ok=False, error="check_error 不能为空"), 400
+        bad = [x for x in ids if not x.isdigit()]
+        if bad:
+            return jsonify(ok=False, error="check_error 只允许数字（逗号/分号/空格分隔）："
+                                           + "、".join(bad[:5])), 400
+    check_error = ",".join(ids)
+
+    machine_tag = str(body.get("machine") or "").strip()
+    machine = next((m for m in _pipeline_machines(pcfg) if m["tag"] == machine_tag), None)
+    if machine is None:
+        return jsonify(ok=False, error="请选择 60T 或 40T 机器"), 400
+
+    where = str(body.get("where") or "auto").strip().lower()
+    if where not in ("auto", "local", "remote"):
+        where = "auto"
+
+    data_dir = str(body.get("data_dir") or "").strip()
+    if not data_dir.startswith("/"):
+        return jsonify(ok=False, error="数据目录必须是绝对路径（可从第一页复制）"), 400
+    data_dir = posixpath.normpath(data_dir)
+
+    stat_root = str(body.get("stat_root") or "").strip() \
+        or posixpath.join(data_dir, "数据结果统计")
+    out_dir = str(body.get("out_dir") or "").strip() \
+        or posixpath.join(stat_root, "analysis_output")
+    if not stat_root.startswith("/") or not out_dir.startswith("/"):
+        return jsonify(ok=False, error="统计目录/输出目录必须是绝对路径"), 400
+    stat_root = posixpath.normpath(stat_root)
+    out_dir = posixpath.normpath(out_dir)
+
+    scripts = Path(str(pcfg["scripts_dir"]))
+    for key, label in (("script_stat", "统计脚本"), ("script_report", "报告脚本")):
+        if not (scripts / str(pcfg[key])).is_file():
+            return jsonify(ok=False, error=f"找不到{label}：{scripts / str(pcfg[key])}"), 400
+    if not os.path.isfile(RUNNER):
+        return jsonify(ok=False, error="pipeline_runner.py 缺失"), 500
+
+    busy = _pipeline_busy()
+    if busy:
+        return jsonify(ok=False, code="BUSY",
+                       error=f"已有流水线任务在执行（{busy['machine']}，已运行 {busy['running_sec']} 秒）",
+                       busy=busy), 409
+
+    def _int(value: Any, default: int, low: int, high: int) -> int:
+        try:
+            return max(low, min(high, int(value)))
+        except (TypeError, ValueError):
+            return default
+
+    python_arg = str(body.get("python") or "").strip()
+    if not _pipeline_python_ok(python_arg):
+        return jsonify(ok=False, error="解释器路径不合法（只允许绝对路径或 python3）"), 400
+    run_remote = where == "remote" or (where == "auto" and not os.path.isdir(data_dir))
+    python = _pipeline_pick_python(python_arg, machine, pcfg, run_remote)
+    if not run_remote and "/" in python and not os.path.isfile(python):
+        return jsonify(ok=False, error=f"本机解释器不存在: {python}"), 400
+    if not run_remote and os.path.isdir(data_dir):
+        probed = _probe_env(python)
+        if not probed.get("ok"):
+            return jsonify(ok=False, error=(
+                f"本机解释器不可用于生成报告：{probed.get('error') or '未知错误'}"
+                f"（{python}）。可在页面点「检测环境」换一个，或 "
+                f"python -m pip install pandas openpyxl pillow")), 400
+
+    req = {
+        "stage": stage,
+        "check_error": check_error,
+        "machine": machine["tag"],
+        "machine_label": machine["label"],
+        "target": machine["target"],
+        "where": where,
+        "python": python,
+        "data_dir": data_dir,
+        "stat_root": stat_root,
+        "out_dir": out_dir,
+        "address": str(body.get("address") or pcfg["address"]).strip() or pcfg["address"],
+        "mode": _int(body.get("mode"), int(pcfg["mode"]), 1, 3),
+        "auto_mode": _int(body.get("auto_mode"), int(pcfg["auto_mode"]), 0, 2),
+        "pinglei_name": str(body.get("pinglei_name") or "").strip()
+                        or posixpath.basename(data_dir) or data_dir,
+        "category_xlsx": str(body.get("category_xlsx") or machine["category_xlsx"]
+                            or pcfg["category_xlsx"]).strip(),
+        "sample_image_limit": _int(body.get("sample_image_limit"),
+                                   int(pcfg["sample_image_limit"]), 0, 2000),
+    }
+    if stage != "stat" and not req["category_xlsx"]:
+        return jsonify(ok=False, error="生成报告需要品类编码表 xlsx，请填写后再执行"), 400
+
+    task = Task("pipeline",
+                title=f"[{machine['label']}] {posixpath.basename(data_dir) or data_dir}")
+    task.pipeline = {"machine": machine, "req": req, "artifacts": []}
+    _prune_tasks()
+    TASKS[task.id] = task
+    _pipeline_claim(task.id, machine["label"])
+    threading.Thread(target=_pipeline_thread, args=(task, req, pcfg), daemon=True).start()
+    return jsonify(ok=True, task_id=task.id, machine=machine["label"],
+                   python=python, where="remote" if run_remote else "local",
+                   stages=PIPELINE_STAGES)
+
+
+@app.post("/api/pipeline/stop/<tid>")
+def api_pipeline_stop(tid: str):
+    task = TASKS.get(tid)
+    if task is None:
+        return jsonify(ok=False, error="任务不存在"), 404
+    task.stop_flag = True
+    _pipeline_kill_local(task)
+    if task.chan is not None:
+        try:
+            task.chan.close()
+        except Exception:
+            pass
+    return jsonify(ok=True)
+
+
+@app.get("/api/pipeline/report")
+def api_pipeline_report():
+    """打开/下载本次任务产出的文件（本地白名单；远端按需 SFTP 取回后发送）。"""
+    tid = (request.args.get("tid") or "").strip()
+    want = (request.args.get("path") or "").strip()
+    download = request.args.get("download") == "1"
+
+    task = TASKS.get(tid)
+    store = getattr(task, "pipeline", None) if task is not None else None
+    if not isinstance(store, dict):
+        return jsonify(ok=False, error="任务不存在或已过期"), 404
+    art = next((a for a in (store.get("artifacts") or []) if a.get("path") == want), None)
+    if art is None:
+        return jsonify(ok=False, error="该文件不属于当前任务，拒绝访问"), 403
+
+    name = str(art.get("name") or posixpath.basename(want))
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    if name.endswith(".html"):
+        mime = "text/html; charset=utf-8"
+    elif name.endswith(".txt"):
+        mime = "text/plain; charset=utf-8"
+
+    if art.get("remote"):
+        try:
+            tgt = _target(str(art.get("target") or ""))
+        except core.DeployError as e:
+            return jsonify(ok=False, error=str(e)), 400
+        cache_dir = os.path.join(HERE, "_work", "pipeline", tid)
+        os.makedirs(cache_dir, exist_ok=True)
+        local = os.path.join(cache_dir, name)
+        part = local + ".part"
+        if not (os.path.isfile(local) and os.path.getsize(local) > 0):
+            tr = core.SFTPTransport(dict(tgt.conn), sudo=False, timeout=20)
+            try:
+                tr.connect()
+                tr.get(want, part)
+            except core.DeployError as e:
+                return jsonify(ok=False, error=f"远端读取失败: {e}"), 502
+            finally:
+                try:
+                    tr.close()
+                except Exception:
+                    pass
+            os.replace(part, local)
+        path = local
+    else:
+        path = os.path.realpath(want)
+        allowed = {os.path.realpath(str(a.get("path")))
+                   for a in (store.get("artifacts") or []) if not a.get("remote")}
+        if path not in allowed or not os.path.isfile(path):
+            return jsonify(ok=False, error="文件不存在或不在允许目录内"), 403
+
+    try:
+        return send_file(path, mimetype=mime, as_attachment=download, download_name=name)
+    except Exception as e:
+        return jsonify(ok=False, error=f"读取文件失败: {e}"), 500
+
+
+_PATHINFO_CACHE: Dict[Any, Any] = {}
+
+
+@app.get("/api/pipeline/pathinfo")
+def api_pipeline_pathinfo():
+    """地址存在性提示：本地 stat + 可选远端 SFTP stat（10 秒缓存）。"""
+    raw = (request.args.get("path") or "").strip()
+    if not raw.startswith("/"):
+        return jsonify(ok=True, local={"exists": False, "isdir": False},
+                       remote=None, error="需要绝对路径")
+    path = posixpath.normpath(raw)
+    local = {"exists": False, "isdir": False, "writable": False}
+    try:
+        local = {
+            "exists": True,
+            "isdir": os.path.isdir(path),
+            "writable": os.access(path, os.W_OK) if os.path.isdir(path) else False,
+        }
+    except OSError:
+        pass
+
+    remote = None
+    if request.args.get("remote") == "1":
+        tag = (request.args.get("machine") or "").strip()
+        machine = next((m for m in _pipeline_machines() if m["tag"] == tag), None)
+        if machine is not None:
+            key = (machine["target"], path)
+            cached = _PATHINFO_CACHE.get(key)
+            now = time.time()
+            if cached and now - float(cached[0]) < 10.0:
+                remote = cached[1]
+            else:
+                tr = None
+                try:
+                    tgt = _target(machine["target"])
+                    tr = core.SFTPTransport(dict(tgt.conn), sudo=False, timeout=8)
+                    tr.connect()
+                    exists = tr.exists(path)
+                    remote = {"exists": bool(exists),
+                              "isdir": bool(exists and tr.isdir(path))}
+                except Exception as e:
+                    remote = {"error": str(e)[:140]}
+                finally:
+                    if tr is not None:
+                        try:
+                            tr.close()
+                        except Exception:
+                            pass
+                _PATHINFO_CACHE[key] = (now, remote)
+    return jsonify(ok=True, path=path, local=local, remote=remote)
 
 
 @app.get("/api/stream/<tid>")

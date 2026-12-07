@@ -595,6 +595,32 @@ def main():
             r = c.post("/api/deploy/force", json={"task_id": "fake-16"})
             check("强制结束接口可用", r.status_code == 200, str(r.status_code))
             check("强制结束后不再占用", not webapp.DEPLOY_LOCK.status())
+            check("状态接口带 deploy 字段（页面接回日志流用）",
+                  "deploy" in st, str(st)[:200])
+
+            # 切页面回来接回正在跑的部署：有任务时给出 task_id，结束后立刻收回
+            fake = webapp.Task("deploy", title="假部署（接回测试）")
+            webapp.TASKS[fake.id] = fake
+            webapp.DEPLOY_ACTIVE["task_id"] = fake.id
+            s2 = c.get("/api/deploy/status").get_json() or {}
+            check("部署执行中能报出 task_id",
+                  (s2.get("deploy") or {}).get("task_id") == fake.id, str(s2)[:200])
+            fake.finish(0)
+            s3 = c.get("/api/deploy/status").get_json() or {}
+            check("部署结束后不再接回旧任务", s3.get("deploy") is None, str(s3)[:200])
+            webapp.TASKS.pop(fake.id, None)
+
+            # 任务回收：结束且超期的删掉，运行中的留着
+            old = webapp.Task("exec", title="旧任务")
+            old.created = _time.time() - webapp.TASK_TTL_SEC - 10
+            old.finish(0)
+            live = webapp.Task("exec", title="运行中")
+            webapp.TASKS[old.id] = old
+            webapp.TASKS[live.id] = live
+            removed = webapp._prune_tasks()
+            check("过期结束任务被回收", old.id not in webapp.TASKS, f"removed={removed}")
+            check("运行中任务不被回收", live.id in webapp.TASKS)
+            webapp.TASKS.pop(live.id, None)
 
             rules = {r.rule for r in webapp.app.url_map.iter_rules()}
             check("锁事件流路由已注册", "/api/deploy/events" in rules, str(sorted(rules))[:300])
@@ -607,6 +633,15 @@ def main():
             check("前端有倒计时与自动解锁",
                   "lockFor" in js and "/api/deploy/status" in js
                   and "/api/deploy/events" in js)
+            check("目录项支持右键复制名称",
+                  "contextmenu" in js and "copyText" in js
+                  and "execCommand" in js)
+            check("页面含复制模式开关", 'id="btnCopyMode"' in html)
+            check("复制模式下 Ctrl+点复制名称",
+                  "setCopyMode" in js and "state.copyMode" in js
+                  and "copy-mode" in html)
+            check("复制模式下右键复制完整路径",
+                  "state.copyMode ? full : it.name" in js)
 
             # 终端模板指令：./xxx ./Ai/det/Yy ./文件 ./文件out<suffix>
             check("页面含两条模板指令",
@@ -864,12 +899,95 @@ def main():
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
+    test_pipeline_web()
+
     print("\n" + "=" * 50)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     if FAIL:
         print("失败项: " + ", ".join(FAIL))
     print("=" * 50)
     return 0 if not FAIL else 1
+
+
+def test_pipeline_web():
+    """第二页（报告生成台）：页面可达、参数校验、产物越权拦截。"""
+    print("\n[第二页] 报告生成台接口")
+    os.environ["DEPLOY_CONFIG"] = CFG
+    try:
+        import webapp as w
+    except Exception as e:                      # 依赖缺失不应让整个自检失败
+        check("webapp 可导入", False, str(e))
+        return
+
+    client = w.app.test_client()
+    check("/pipeline 返回 200", client.get("/pipeline").status_code == 200)
+    check("/static/pipeline.js 返回 200",
+          client.get("/static/pipeline.js").status_code == 200)
+
+    cfg = client.get("/api/pipeline/config")
+    data = cfg.get_json() or {}
+    check("/api/pipeline/config 返回 200 且 ok",
+          cfg.status_code == 200 and data.get("ok") is True, str(data)[:120])
+    check("配置返回机器清单字段", isinstance(data.get("machines"), list))
+
+    r = client.post("/api/pipeline/run", json={"machine": "60T", "check_error": ""})
+    check("空 check_error 被拒绝（400）", r.status_code == 400, str(r.get_json())[:120])
+
+    r = client.post("/api/pipeline/run",
+                    json={"machine": "60T", "check_error": "83,abc"})
+    check("非数字 check_error 被拒绝（400）", r.status_code == 400)
+
+    r = client.post("/api/pipeline/run",
+                    json={"machine": "60T", "check_error": "83",
+                          "data_dir": "relative/path"})
+    check("相对路径数据目录被拒绝（400）", r.status_code == 400)
+
+    # 解释器：配置回显 / 非法值拒绝 / 本机探测
+    mlist = data.get("machines") or []
+    check("机器清单带 python 字段",
+          all("python" in m for m in mlist) if mlist else True,
+          str(mlist)[:80])
+
+    r = client.post("/api/pipeline/run",
+                    json={"machine": "60T", "check_error": "83",
+                          "data_dir": "/tmp/x", "python": "rm -rf /"})
+    check("非法解释器被拒绝（400）", r.status_code == 400,
+          str(r.get_json())[:100])
+
+    # 环境探测：自检配置里没有 60T/40T，这里注入一台假机器只验证接口逻辑
+    orig_machines = w._pipeline_machines
+    w._pipeline_machines = lambda pcfg=None: [{
+        "tag": "60T", "target": "B", "label": "60T · B",
+        "python": "/usr/bin/python3", "category_xlsx": "",
+    }]
+    try:
+        r = client.get("/api/pipeline/env?machine=60T&source=local&refresh=1")
+        env = r.get_json() or {}
+        check("环境探测返回候选列表",
+              r.status_code == 200 and isinstance(env.get("candidates"), list)
+              and len(env.get("candidates") or []) > 0,
+              str(env)[:120])
+        check("环境探测给出 recommended 字段",
+              "recommended" in env)
+    finally:
+        w._pipeline_machines = orig_machines
+
+    task = w.Task("pipeline", "selftest")
+    task.pipeline = {"artifacts": [{"name": "ok.html", "path": "/tmp/selftest_ok.html",
+                                    "remote": False, "target": "B"}]}
+    w.TASKS[task.id] = task
+    try:
+        r = client.get(f"/api/pipeline/report?tid={task.id}&path=/etc/passwd")
+        check("非任务产物的路径被拒绝（403）", r.status_code == 403,
+              str(r.status_code))
+        r = client.get("/api/pipeline/report?tid=nope&path=/etc/passwd")
+        check("未知任务读取被拒绝（404）", r.status_code == 404)
+    finally:
+        w.TASKS.pop(task.id, None)
+
+    r = client.get("/api/pipeline/pathinfo?path=relative")
+    check("pathinfo 对相对路径给出提示",
+          (r.get_json() or {}).get("error", "") != "")
 
 
 if __name__ == "__main__":

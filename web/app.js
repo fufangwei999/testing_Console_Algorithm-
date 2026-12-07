@@ -39,6 +39,7 @@
     termMeta: $("termMeta"),
     btnUp: $("btnUp"),
     btnBrowse: $("btnBrowse"),
+    btnCopyMode: $("btnCopyMode"),
     dirList: $("dirList"),
     btnStop: $("btnStop"),
     lockTip: $("lockTip"),
@@ -48,6 +49,13 @@
     termLockText: $("termLockText"),
     btnTermForce: $("btnTermForce"),
     toast: $("toast"),
+    dataDirBox: $("dataDirBox"),
+    addrRows: $("addrRows"),
+    btnCopyAddr: $("btnCopyAddr"),
+    linkPipeline: $("linkPipeline"),
+    viewConsole: $("viewConsole"),
+    viewPipeline: $("viewPipeline"),
+    pipeFrame: $("pipeFrame"),
   };
 
   const state = {
@@ -57,6 +65,7 @@
     selected: null,
     deployTaskId: null,
     deploySource: null,
+    reattaching: false,  // 本页是否在「接回」别的页面/上次的部署任务
     target: "",          // 当前终端对应的服务器
     targets: [],
     sessions: {},        // 服务器名 -> 会话（cwd / 任务 / 输出元素 / 历史）
@@ -65,6 +74,8 @@
     locks: [],           // 服务端当前占用的部署锁（别的网页/用户的任务）
     lockSource: null,    // 全局锁事件流
     quick: null,         // 模板指令待补全：{run, dir, suffix}
+    copyMode: false,     // 复制模式：Ctrl+点文件夹复制名称
+    lastAddr: "",        // 最近一次部署完成给出的数据目录（第二页可直接用）
   };
 
   const QUICK_DIR = "./Ai/det/Yy";          // 第四参数后缀的来源目录
@@ -89,6 +100,7 @@
     document.documentElement.setAttribute("data-theme", t);
     try { localStorage.setItem(THEME_KEY, t); } catch (e) { /* 隐私模式忽略 */ }
     renderThemeBtn();
+    notifyPipeTheme(t);      // 内嵌的报告台跟着换色
   }
 
   // ---------- 小工具 ----------
@@ -114,8 +126,116 @@
     toastTimer = setTimeout(() => { el.toast.hidden = true; }, 6000);
   }
 
+  // ---------- 页内视图切换：控制台 / 报告生成台（iframe 常驻，切走不卸载） ----------
+  // 首页的 DOM、SSE、终端输出原样留在内存里，只是 display 互斥，
+  // 所以「打开生成台再切回来」不会清掉第一页的任何数据。
+  const NAV_VIEW_BTNS = Array.from(document.querySelectorAll(".nav-tab[data-view]"));
+  const PIPE_SRC_DEFAULT = "/pipeline?embed=1";
+
+  function sizePipeFrame() {
+    if (!el.pipeFrame) return;
+    const bar = document.querySelector(".topbar");
+    const h = Math.max(240, document.documentElement.clientHeight - (bar ? bar.offsetHeight : 56));
+    el.pipeFrame.style.height = `${h}px`;
+  }
+
+  function showView(view) {
+    const pipe = view === "pipeline";
+    el.viewConsole.hidden = pipe;
+    el.viewPipeline.hidden = !pipe;
+    NAV_VIEW_BTNS.forEach((b) => {
+      const on = (b.dataset.view === "pipeline") === pipe;
+      b.classList.toggle("active", on);
+      if (on) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
+    });
+    if (pipe) {
+      sizePipeFrame();
+      // 告诉 iframe「我又显示出来了」，让它把自己的日志滚到底
+      try { el.pipeFrame.contentWindow.postMessage({ type: "shown" }, location.origin); }
+      catch (e) { /* 还没加载 */ }
+    } else {
+      // 隐藏期间浏览器会丢掉 scrollTop，切回控制台补一次到底
+      if (el.autoScroll.checked) {
+        el.logConsole.scrollTop = el.logConsole.scrollHeight;
+        const s = activeSession();
+        if (s && s.out) s.out.scrollTop = s.out.scrollHeight;
+      }
+    }
+    const want = pipe ? "#pipeline" : "#console";
+    try {
+      // 只改 hash：不触发重新加载，刷新/收藏后仍停在同一个视图
+      if (location.hash !== want) history.replaceState(null, "", want);
+    } catch (e) { /* 忽略 */ }
+  }
+
+  // 打开报告台：iframe 已有内容就只切显示；只有带了新的数据目录参数才重载它（首页不受影响）
+  function openPipeline(query) {
+    const q = String(query || "").replace(/^\?/, "");
+    const src = q ? `${PIPE_SRC_DEFAULT}&${q}` : PIPE_SRC_DEFAULT;
+    if (el.pipeFrame.dataset.src !== src) {
+      el.pipeFrame.dataset.src = src;
+      el.pipeFrame.src = src;
+    }
+    showView("pipeline");
+  }
+
+  function notifyPipeTheme(theme) {
+    try {
+      if (el.pipeFrame && el.pipeFrame.dataset.src && el.pipeFrame.contentWindow) {
+        el.pipeFrame.contentWindow.postMessage({ type: "theme", theme }, location.origin);
+      }
+    } catch (e) { /* iframe 还没就绪 */ }
+  }
+
+  // 内嵌的报告台点「部署控制台」：只切视图，谁都不重载
+  window.addEventListener("message", (e) => {
+    if (e.origin !== location.origin) return;
+    const d = e.data || {};
+    if (d.type === "nav" && d.view === "console") showView("console");
+  });
+
   // ---------- 输出渲染：先攒队列，一帧刷一次，避免逐行回流 ----------
   const MAX_LINES = 3000;
+
+  // ---------- 日志持久化：切到报告台再切回来 / 刷新页面后把日志接回来 ----------
+  // 用 sessionStorage 而不是 localStorage：它是「单标签页」级，
+  // 站内两个页面来回切会保留，关掉标签页就清掉，不会把旧日志留给下一次会话。
+  const LOG_KEY_PREFIX = "console.log.";
+  const LOG_KEEP_LINES = 1200;         // 每块日志最多存这么多行
+  const LOG_KEEP_BYTES = 700 * 1024;   // 超了就只留后半段，别撑爆 sessionStorage
+  const ALL_SINKS = new Set();         // 页面隐藏前统一落盘
+
+  function readStoredLog(key) {
+    try {
+      const raw = sessionStorage.getItem(LOG_KEY_PREFIX + key);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter((x) => Array.isArray(x) && x.length >= 3) : [];
+    } catch (e) { return []; }
+  }
+
+  function writeStoredLog(key, lines) {
+    if (!key) return;
+    try {
+      let text = JSON.stringify(lines);
+      if (text.length > LOG_KEEP_BYTES) {
+        text = JSON.stringify(lines.slice(-Math.floor(LOG_KEEP_LINES / 2)));
+      }
+      sessionStorage.setItem(LOG_KEY_PREFIX + key, text);
+    } catch (e) { /* 隐私模式 / 配额满：日志只留在内存里 */ }
+  }
+
+  function dropStoredLog(key) {
+    if (!key) return;
+    try { sessionStorage.removeItem(LOG_KEY_PREFIX + key); } catch (e) { /* 忽略 */ }
+  }
+
+  // 页面切走 / 关闭前把还没落盘的日志写掉
+  function flushAllLogs() {
+    ALL_SINKS.forEach((s) => {
+      try { s.flush(); s.save(); } catch (e) { /* 忽略 */ }
+    });
+  }
 
   function buildLine(text, cls, ts) {
     const span = document.createElement("span");
@@ -133,8 +253,21 @@
   }
 
   function makeSink(node) {
+    // 节点上带 data-log-key 的才做持久化（部署日志 / 各服务器终端输出）
+    const key = (node.dataset && node.dataset.logKey) || "";
     const pending = [];
-    let raf = 0, chars = 0;
+    let raf = 0, chars = 0, saveTimer = 0;
+    let lines = key ? readStoredLog(key) : [];
+
+    function save() {
+      saveTimer = 0;
+      writeStoredLog(key, lines);
+    }
+
+    function scheduleSave() {
+      if (!key || saveTimer) return;
+      saveTimer = setTimeout(save, 400);   // 逐行写 sessionStorage 太费，攒一下
+    }
 
     function flush() {
       raf = 0;
@@ -142,12 +275,30 @@
       // 追加前判断是否贴底，贴底才自动跟随，用户翻看历史时不动
       const stick = el.autoScroll.checked && nearBottom(node);
       const frag = document.createDocumentFragment();
-      for (const it of pending) frag.appendChild(buildLine(it.text, it.cls, it.ts));
+      for (const it of pending) {
+        const ts = it.ts || hhmmss();
+        frag.appendChild(buildLine(it.text, it.cls, ts));
+        if (key) lines.push([ts, it.cls || "INFO", it.text]);
+      }
       pending.length = 0;
       chars = 0;
       node.appendChild(frag);
       while (node.childNodes.length > MAX_LINES) node.removeChild(node.firstChild);
+      if (key) {
+        if (lines.length > LOG_KEEP_LINES) lines.splice(0, lines.length - LOG_KEEP_LINES);
+        scheduleSave();
+      }
       if (stick) node.scrollTop = node.scrollHeight;
+    }
+
+    // 首次创建时把上次存的日志补回 DOM（切页面回来就是靠这个）
+    function restore() {
+      if (!lines.length) return;
+      const frag = document.createDocumentFragment();
+      for (const [ts, cls, text] of lines) frag.appendChild(buildLine(text, cls, ts));
+      node.appendChild(frag);
+      while (node.childNodes.length > MAX_LINES) node.removeChild(node.firstChild);
+      if (el.autoScroll.checked) node.scrollTop = node.scrollHeight;
     }
 
     function push(text, cls, ts) {
@@ -162,11 +313,17 @@
     function reset() {
       pending.length = 0;
       chars = 0;
+      lines = [];
       if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
       node.textContent = "";
+      dropStoredLog(key);     // 用户点「清空」就真的清掉，不留在缓存里
     }
 
-    return { push, flush, reset };
+    const sink = { push, flush, reset, save, restore };
+    ALL_SINKS.add(sink);
+    restore();                // 新建即恢复：切页面回来能直接看到上次的日志
+    return sink;
   }
 
   const SINKS = new WeakMap();
@@ -346,6 +503,7 @@
     el.progressText.textContent = "";
     el.planBox.hidden = true;
     el.planText.textContent = "";
+    if (el.dataDirBox) el.dataDirBox.hidden = true;
   }
 
   // ---------- 部署锁：谁在占用、还要多久 ----------
@@ -435,7 +593,38 @@
     try {
       const d = await api("/api/deploy/status");
       setLocks(d.busy || []);
+      maybeReattachDeploy(d.deploy);      // 部署还在跑：把日志流接回来
     } catch (e) { /* 未登录或网络抖动：保持现状，不打扰用户 */ }
+  }
+
+  // 切到报告台再切回来 / 换了标签页：若服务器端部署仍在执行，
+  // 接回 /api/stream/<tid>（从 0 号事件回放），日志、阶段、进度继续走。
+  // 每个任务只接一次，避免每次 5 秒轮询都清空日志重放。
+  let reattachMiss = "";
+  function maybeReattachDeploy(info) {
+    if (!info || !info.task_id) {
+      reattachMiss = "";
+      // 接过流但服务端已没有任务、又没收到 end（例如后端重启）：恢复空闲，别卡住按钮
+      if (state.reattaching) {
+        state.reattaching = false;
+        setBusy(false);
+        el.flowState.textContent = "空闲";
+      }
+      return;
+    }
+    if (state.running) return;                                              // 本页正在发起/跟踪
+    if (state.deployTaskId === info.task_id && state.deploySource) return;   // 本页已在跟
+    if (reattachMiss === info.task_id) return;
+    reattachMiss = info.task_id;
+    resetFlow();
+    sinkFor(el.logConsole).reset();     // 回放会重发全部日志，先清空免得重复
+    state.deployTaskId = info.task_id;
+    state.reattaching = true;
+    setBusy(true);
+    el.flowState.textContent = "接入中…";
+    appendLine(el.logConsole,
+      `已接入执行中的部署任务 ${info.task_id}（${info.title || ""}，日志回放中）`, "sys");
+    attachDeployStream(info.task_id);
   }
 
   function tickLocks() {
@@ -521,11 +710,62 @@
     }
   }
 
+  // ---------- 部署完成后的「数据目录地址」：复制给第二页用 ----------
+  function machineTagOf(t) {
+    const note = String((t && t.note) || "");
+    if (note.indexOf("60T") >= 0) return "60T";
+    if (note.indexOf("40T") >= 0) return "40T";
+    return (t && t.name) || "机器";
+  }
+
+  function renderAddrBox(ev) {
+    const targets = (ev.targets || []).filter((t) => t && t.data_dir);
+    if (!targets.length) { el.dataDirBox.hidden = true; return; }
+    el.addrRows.innerHTML = "";
+    targets.forEach((t) => {
+      const row = document.createElement("div");
+      row.className = "addr-row";
+
+      const badge = document.createElement("span");
+      badge.className = "machine-badge";
+      badge.textContent = `${machineTagOf(t)} · ${t.name}`;
+      badge.title = `主机 ${t.host || "-"}　AI 父目录 ${t.ai_parent || "-"}`;
+
+      const code = document.createElement("code");
+      code.textContent = t.data_dir;
+      code.title = [
+        `数据目录：${t.data_dir}`,
+        `输出目录建议：${t.out_dir || "-"}`,
+        `落地文件：${(ev.dropped || []).join("\n") || "-"}`,
+      ].join("\n");
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ghost small";
+      btn.textContent = "复制";
+      btn.addEventListener("click", () => copyAndToast(t.data_dir, `已复制：${t.data_dir}`));
+
+      row.append(badge, code, btn);
+      el.addrRows.appendChild(row);
+    });
+
+    const first = targets[0];
+    state.lastAddr = first.data_dir;
+    el.btnCopyAddr.hidden = targets.length !== 1;
+    el.btnCopyAddr.onclick = () => copyAndToast(state.lastAddr || "", "已复制数据目录");
+
+    const params = new URLSearchParams({ addr: first.data_dir, machine: machineTagOf(first) });
+    if (first.out_dir) params.set("out", first.out_dir);
+    el.linkPipeline.href = `/pipeline?${params.toString()}`;
+    el.dataDirBox.hidden = false;
+  }
+
   function attachDeployStream(taskId) {
     if (state.deploySource) {
       try { state.deploySource.close(); } catch (e) { /* 已断开 */ }
     }
     state.deploySource = openStream(taskId, {
+      result: (ev) => renderAddrBox(ev),
       log: (ev) => appendLine(el.logConsole, ev.msg, ev.level),
       phase: (ev) => setStage(ev.phase),
       progress: (ev) => {
@@ -551,6 +791,8 @@
       },
       end: (ev) => {
         const rc = ev.rc;
+        state.deploySource = null;
+        state.reattaching = false;
         setBusy(false);
         refreshLock();   // 服务端锁已释放，立刻同步按钮状态
         if (rc === 0) {
@@ -645,6 +887,8 @@
       buf: "",
       out: null,
       items: [],
+      total: 0,          // 目录项总数（后端可能截断）
+      truncated: false,
       meta: "",
       dirLoaded: false,
       hist: loadHist(t.name),
@@ -660,8 +904,10 @@
     pre.setAttribute("aria-live", "polite");
     pre.setAttribute("aria-label", `${sess.name} 命令输出`);
     pre.hidden = true;
+    pre.dataset.logKey = `term.${sess.name}`;   // 切页面回来接着显示上次的输出
     el.termOutputs.appendChild(pre);
     sess.out = pre;
+    sinkFor(pre);                               // 建 sink 并回填缓存
     return pre;
   }
 
@@ -741,6 +987,8 @@
     Object.values(state.sessions).forEach((x) => {
       if (x.out) x.out.hidden = x !== s;
     });
+    // 隐藏状态下恢复/追加的输出拿不到正确 scrollHeight，切过来时补一次到底
+    if (s.out && el.autoScroll.checked) s.out.scrollTop = s.out.scrollHeight;
     el.termInput.disabled = !!s.taskId;
     el.termInput.placeholder = `在 ${s.host} 的 ${s.cwd || s.base} 下执行；↑↓ 历史，Tab 补全，Ctrl+C 中断`;
     el.btnStop.disabled = !s.taskId;
@@ -781,6 +1029,84 @@
     });
   }
 
+  // 复制文本：分级降级，任何浏览器都要有兜底，不留「复制失败」死路
+  //   1) 异步剪贴板 API：https / localhost 才有安全上下文（页面还得有焦点）
+  //   2) execCommand("copy")：http://192.168.x.x 局域网访问走这里；
+  //      注意必须先把 textarea 放到视野内可渲染区并 focus()，
+  //      否则部分浏览器（含 IE 内核 / 国产双核浏览器）会直接返回 false
+  //   3) window.clipboardData：老 IE 内核
+  //   4) prompt 弹框：上面全被拒时，把文本选中给用户自己 Ctrl+C
+  // 返回 "ok"=已写入剪贴板；"manual"=已弹框手动复制；""=彻底失败
+  async function copyText(text) {
+    const s = String(text == null ? "" : text);
+    if (!s) return "";
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(s);
+        return "ok";
+      } catch (e) { /* 继续降级 */ }
+    }
+    let ta = null;
+    try {
+      ta = document.createElement("textarea");
+      ta.value = s;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "0";
+      ta.style.left = "-9999px";
+      ta.style.width = "1px";
+      ta.style.height = "1px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, s.length);
+      if (document.execCommand("copy")) return "ok";
+    } catch (e) { /* 继续降级 */ } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+    }
+    try {
+      if (window.clipboardData && window.clipboardData.setData("Text", s)) return "ok";
+    } catch (e) { /* 继续降级 */ }
+    try {
+      window.prompt("当前浏览器不允许自动写入剪贴板，请按 Ctrl+C 复制：", s);
+      return "manual";
+    } catch (e) { /* 忽略 */ }
+    return "";
+  }
+
+  // 统一「复制 + 提示」，避免每个调用点各写一遍三态判断
+  async function copyAndToast(text, okMsg) {
+    const r = await copyText(text);
+    if (r === "ok") {
+      toast(okMsg, "ok");
+    } else if (r === "manual") {
+      toast("浏览器禁止自动复制：已弹框选中内容，按 Ctrl+C 即可", "");
+    } else {
+      toast(`复制失败：${text}`, "err");
+    }
+    return r === "ok";
+  }
+
+  function updateCopyBtn() {
+    el.btnCopyMode.setAttribute("aria-pressed", state.copyMode ? "true" : "false");
+    el.btnCopyMode.title = state.copyMode
+      ? "复制模式已开启：按住 Ctrl 点文件夹复制名称（再点一次关闭）"
+      : "复制模式：开启后按住 Ctrl 点文件夹复制名称";
+  }
+
+  function setCopyMode(on) {
+    state.copyMode = !!on;
+    updateCopyBtn();
+    if (state.copyMode) {
+      clearQuick();       // 和模板指令互斥，Ctrl+点击只做一件事
+      toast("复制模式：按住 Ctrl 点文件夹即可复制名称", "");
+    } else {
+      toast("复制模式已关闭", "");
+    }
+    if (activeSession()) renderDir();
+  }
+
   function renderDir() {
     const s = activeSession();
     if (!s) return;
@@ -795,10 +1121,18 @@
       b.textContent = `${it.dir ? "📁" : "📄"} ${it.name}`;
       const here = s.cwd.replace(/\/$/, "");
       if (it.dir) {
-        b.title = state.quick
-          ? `Shift/Ctrl+点击填入命令：${it.name}`
-          : `进入 ${it.name}`;
+        b.title = state.copyMode
+          ? `Ctrl+点击复制名称，右键复制完整路径：${it.name}`
+          : state.quick
+            ? `Shift/Ctrl+点击填入命令：${it.name}（右键复制名称）`
+            : `进入 ${it.name}（右键复制名称）`;
         b.addEventListener("click", async (e) => {
+          // 复制模式：Ctrl+点 = 复制名称，不进目录
+          if ((e.ctrlKey || e.metaKey) && state.copyMode) {
+            e.preventDefault();
+            await copyAndToast(it.name, `已复制名称：${it.name}`);
+            return;
+          }
           // 模板模式下 Shift 或 Ctrl 点文件夹 = 把它当第三参数补全
           if ((e.shiftKey || e.ctrlKey || e.metaKey) && state.quick) {
             e.preventDefault();
@@ -811,20 +1145,38 @@
         sz.className = "sz";
         sz.textContent = fmtSize(it.size);
         b.appendChild(sz);
-        b.title = state.quick
-          ? `${it.name}（点击填入命令）`
-          : `${it.name}  ${fmtSize(it.size)}（点击复制完整路径）`;
-        b.addEventListener("click", async () => {
+        b.title = state.copyMode
+          ? `Ctrl+点击复制名称，右键复制完整路径：${it.name}`
+          : state.quick
+            ? `${it.name}（点击填入命令，右键复制名称）`
+            : `${it.name}  ${fmtSize(it.size)}（点击复制路径，右键复制名称）`;
+        b.addEventListener("click", async (e) => {
+          if ((e.ctrlKey || e.metaKey) && state.copyMode) {
+            e.preventDefault();
+            await copyAndToast(it.name, `已复制名称：${it.name}`);
+            return;
+          }
           if (await pickQuickFile(it.name)) return;   // 模板模式：补全命令
           const full = `${here}/${it.name}`;
-          try {
-            await navigator.clipboard.writeText(full);
-            toast(`已复制：${full}`, "ok");
-          } catch (e) { toast(full, ""); }
+          await copyAndToast(full, `已复制：${full}`);
         });
       }
+      // 右键：复制模式开启时复制完整路径，否则复制名称
+      b.addEventListener("contextmenu", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const full = `${here}/${it.name}`;
+        const text = state.copyMode ? full : it.name;
+        await copyAndToast(text, `已复制${state.copyMode ? "路径" : "名称"}：${text}`);
+      });
       frag.appendChild(b);
     });
+    if (s.truncated) {
+      const tip = document.createElement("div");
+      tip.className = "hint dir-more";
+      tip.textContent = `共 ${s.total} 项，仅显示前 ${s.items.length} 项（其余请用命令行 ls 查看）`;
+      frag.appendChild(tip);
+    }
     el.dirList.appendChild(frag);
   }
 
@@ -841,6 +1193,8 @@
       const data = await api(`/api/browse?target=${encodeURIComponent(sess.name)}&path=${encodeURIComponent(path)}`);
       sess.items = data.items || [];
       sess.dirLoaded = true;
+      sess.total = Number(data.total || (data.items || []).length);
+      sess.truncated = !!data.truncated;
       if (data.path) sess.cwd = data.path;
       if (isActive()) { renderCrumbs(); renderDir(); }
     } catch (e) {
@@ -930,6 +1284,8 @@
   async function armQuick(run) {
     const s = activeSession();
     if (!s) { toast("请先选择目标服务器", "err"); return; }
+    state.copyMode = false;      // 模板指令和复制模式互斥
+    updateCopyBtn();
     state.quick = { run, dir: QUICK_DIR, suffix: "" };
     el.termInput.value = `${run} ${QUICK_DIR} ./`;
     el.termInput.placeholder = "点文件名，或 Shift/Ctrl+点文件夹，补全后两个参数";
@@ -1113,6 +1469,27 @@
       setTheme(currentTheme() === "dark" ? "light" : "dark");
     });
 
+    // 顶部导航：页内切换，不跳转、不重载
+    NAV_VIEW_BTNS.forEach((b) => {
+      b.addEventListener("click", () => {
+        if (b.dataset.view !== "pipeline") { showView("console"); return; }
+        // 已经开着就只切回来（保留 iframe 里的数据目录参数和正在跑的任务）
+        if (el.pipeFrame.dataset.src) showView("pipeline");
+        else openPipeline("");
+      });
+    });
+
+    // 「去第二页 →」：把数据目录参数交给内嵌的报告台，控制台保持运行
+    el.linkPipeline.addEventListener("click", (e) => {
+      e.preventDefault();
+      const href = el.linkPipeline.getAttribute("href") || "/pipeline";
+      openPipeline(href.split("?")[1] || "");
+    });
+
+    window.addEventListener("resize", () => {
+      if (!el.viewPipeline.hidden) sizePipeFrame();
+    });
+
     el.btnReload.addEventListener("click", async () => {
       try {
         await loadConfig();
@@ -1141,11 +1518,11 @@
     el.btnCancelConfirm.addEventListener("click", () => answerConfirm(false));
 
     el.btnClearLog.addEventListener("click", () => { sinkFor(el.logConsole).reset(); });
-    el.btnCopyLog.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(el.logConsole.innerText);
-        toast("日志已复制", "ok");
-      } catch (e) { toast("复制失败，请手动选中", "err"); }
+    el.btnCopyLog.addEventListener("click", () => copyAndToast(el.logConsole.innerText, "日志已复制"));
+    // 切页面 / 关标签页前把日志落盘（sessionStorage 只在同一标签页内有效）
+    window.addEventListener("pagehide", flushAllLogs);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushAllLogs();
     });
 
     el.termForm.addEventListener("submit", (e) => {
@@ -1173,7 +1550,11 @@
         sinkFor(s.out).reset();
         return;
       }
-      if (e.key === "Escape") { el.termInput.value = ""; clearQuick(); }
+      if (e.key === "Escape") {
+        el.termInput.value = "";
+        clearQuick();
+        if (state.copyMode) setCopyMode(false);
+      }
     });
 
     // 手动改了输入框就说明不要模板补全了
@@ -1219,6 +1600,8 @@
 
     el.btnBrowse.addEventListener("click", () => refreshDir(state.target));
     el.btnUp.addEventListener("click", gotoParent);
+    el.btnCopyMode.addEventListener("click", () => setCopyMode(!state.copyMode));
+    updateCopyBtn();
 
     document.querySelectorAll(".chip[data-cmd]").forEach((b) => {
       b.addEventListener("click", (e) => {
@@ -1241,6 +1624,11 @@
   (async function init() {
     bind();
     renderThemeBtn();
+    // 地址栏带 #pipeline（刷新/收藏/外部链接）就直接显示报告台；否则留在控制台
+    if (location.hash === "#pipeline") openPipeline("");
+    else showView("console");
+    el.logConsole.dataset.logKey = "deploy";    // 部署日志：切页面回来不丢
+    sinkFor(el.logConsole);
     el.btnDeploy.disabled = true;
     el.btnDry.disabled = true;
     el.btnStop.disabled = true;

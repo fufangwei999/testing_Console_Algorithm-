@@ -28,6 +28,12 @@
     <span class="pulse" aria-hidden="true"></span>
     <h1>AI 算法测试控制台</h1>
   </div>
+  <nav class="nav-tabs" aria-label="页面导航">
+    <!-- 页内切换：报告台以 iframe 常驻，切过去再切回来不会重载首页，日志/终端/事件流都不丢 -->
+    <button type="button" class="nav-tab active" data-view="console" aria-current="page">部署控制台</button>
+    <button type="button" class="nav-tab" data-view="pipeline"
+            title="在页内打开报告生成台：首页保持运行，部署与日志不受影响">报告生成台</button>
+  </nav>
   <div class="env" id="envChips" aria-live="polite"></div>
   <div class="topbar-actions">
     <button type="button" id="btnTheme" class="ghost theme-btn" aria-pressed="false"
@@ -42,6 +48,8 @@
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
+<!-- 视图一：部署控制台（常驻，不因切页卸载） -->
+<div id="viewConsole" class="view-pane">
 <main class="layout">
   <!-- 左：包列表 -->
   <section class="panel pkg-panel" aria-labelledby="pkgTitle">
@@ -101,6 +109,21 @@
   </section>
 </main>
 
+<!-- 部署完成后给出的数据目录地址：复制到第二页即可开始统计 -->
+<section class="addr-card" id="dataDirBox" hidden aria-live="polite">
+  <div class="addr-head">
+    <span class="badge-soft">数据目录</span>
+    <h2>第二页统计地址</h2>
+    <span class="hint">复制后到「报告生成台」粘贴，或直接点右侧按钮携带过去</span>
+  </div>
+  <div class="addr-rows" id="addrRows"></div>
+  <div class="addr-actions">
+    <button type="button" id="btnCopyAddr" class="primary small">复制数据目录</button>
+    <a id="linkPipeline" class="ghost small" href="/pipeline"
+       title="在页内打开报告生成台（首页保持运行）">去第二页 →</a>
+  </div>
+</section>
+
 <!-- 多服务器终端：每台目标一个 tab -->
 <section class="panel term-panel" aria-labelledby="termTitle">
   <div class="panel-head">
@@ -109,6 +132,10 @@
     <div class="term-path">
       <button type="button" id="btnUp" class="ghost small" title="返回上一级 (Ctrl+↑)">↑</button>
       <nav id="termCrumbs" class="crumbs" aria-label="当前目录"></nav>
+      <!-- 复制模式：开启后按住 Ctrl 点文件夹即复制名称 -->
+      <button type="button" id="btnCopyMode" class="ghost small copy-mode"
+              aria-pressed="false"
+              title="复制模式：开启后按住 Ctrl 点文件夹复制名称">📋</button>
       <button type="button" id="btnBrowse" class="ghost small" title="刷新目录">↻</button>
     </div>
   </div>
@@ -146,6 +173,12 @@
   <div class="term-meta" id="termMeta"></div>
   <div id="termOutputs"></div>
 </section>
+</div>
+
+<!-- 视图二：报告生成台（iframe 常驻，切走只隐藏、不卸载；任务与日志继续跑） -->
+<div id="viewPipeline" class="view-pane" hidden>
+  <iframe id="pipeFrame" title="报告生成台" loading="lazy"></iframe>
+</div>
 
 <script src="/static/app.js"></script>
 </body>

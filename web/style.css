@@ -523,6 +523,13 @@ html[data-theme="dark"] .ln.cmd { color: #9ad0ff; }
 /* 模板指令：需要配合点文件名补全，样式上和即执行的区别开 */
 .chip.tpl { border-style: dashed; }
 
+/* 复制模式开关：开启时高亮，提示当前 Ctrl+点击是复制而不是补全 */
+button.copy-mode[aria-pressed="true"] {
+  border-color: var(--accent, var(--ok));
+  color: var(--accent, var(--ok));
+  background: color-mix(in srgb, var(--accent, var(--ok)) 14%, transparent);
+}
+
 /* ---------- 部署占用提示 ---------- */
 .lock-tip {
   display: flex;
@@ -557,4 +564,347 @@ html[data-theme="dark"] .ln.cmd { color: #9ad0ff; }
 
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
+}
+
+/* ============================================================
+   多页面：顶栏页签
+   ============================================================ */
+.nav-tabs {
+  display: flex; align-items: center; gap: 4px;
+  padding: 3px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel-2);
+}
+.nav-tab {
+  position: relative;
+  padding: 5px 12px; border-radius: 8px;
+  color: var(--muted); text-decoration: none;
+  font-size: 12.5px; white-space: nowrap;
+  transition: color .12s ease, background .12s ease;
+}
+.nav-tab:hover { color: var(--text); background: var(--btn-bg-hover); }
+.nav-tab.active { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.nav-tab.active::after {
+  content: ""; position: absolute; left: 12px; right: 12px; bottom: -4px;
+  height: 2px; border-radius: 2px;
+  background: linear-gradient(90deg, var(--primary-a), var(--primary-b));
+}
+
+/* 通用小徽标 */
+.machine-badge {
+  display: inline-block;
+  font-size: 11px; font-weight: 600;
+  padding: 2px 8px; border-radius: 999px;
+  color: var(--accent); background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  white-space: nowrap;
+}
+.badge-soft {
+  display: inline-block;
+  font-size: 11px; padding: 2px 8px; border-radius: 999px;
+  color: var(--accent); background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+}
+
+/* ============================================================
+   页面一：部署完成后的数据目录地址卡
+   ============================================================ */
+.addr-card {
+  margin: 14px 18px 18px;
+  padding: 14px;
+  border: 1px solid var(--accent-line);
+  border-radius: 12px;
+  background: linear-gradient(180deg, var(--accent-soft) 0%, transparent 190%);
+  box-shadow: var(--shadow-sm);
+  animation: addrIn .26s ease both;
+}
+@keyframes addrIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+.addr-head {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.addr-head h2 { font-size: 14px; }
+.addr-rows { display: flex; flex-direction: column; gap: 6px; }
+.addr-row {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px; align-items: center;
+}
+.addr-row code {
+  font-family: var(--mono); font-size: 12px;
+  padding: 6px 9px; border-radius: 8px;
+  background: var(--input-bg); border: 1px solid var(--line);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.addr-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.addr-actions a,
+.artifact-row a {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 8px;
+  border: 1px solid var(--btn-border); background: var(--btn-bg);
+  color: var(--text); text-decoration: none; font-size: 12px;
+  transition: background .12s ease, border-color .12s ease;
+}
+.addr-actions a:hover,
+.artifact-row a:hover { background: var(--btn-bg-hover); border-color: var(--accent-line); }
+
+/* ============================================================
+   页面二：报告生成台
+   ============================================================ */
+.pipeline-layout {
+  grid-template-columns: 380px minmax(0, 1fr);
+  padding-bottom: 18px;
+}
+.pipe-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+
+.param-panel .field { margin-bottom: 12px; }
+.field-label {
+  display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px;
+}
+.req { color: var(--err); }
+
+.param-panel input[type="text"],
+.param-panel input[type="number"],
+.adv-body select {
+  width: 100%;
+  background: var(--input-bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 8px 10px;
+  font: inherit;
+}
+.param-panel input:focus,
+.param-panel select:focus,
+.mono-input:focus {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(59, 167, 245, .18);
+}
+
+.mono-input {
+  width: 100%;
+  min-height: 76px;
+  resize: vertical;
+  line-height: 1.55;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  background: var(--input-bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 8px 10px;
+}
+.mono-input::placeholder { color: var(--muted); opacity: .8; }
+
+.path-input { display: flex; gap: 6px; align-items: center; }
+.path-input input { flex: 1; min-width: 0; }
+
+.field-hint { font-size: 11.5px; color: var(--muted); margin: 5px 0 0; line-height: 1.5; }
+.field-hint.ok { color: var(--ok); }
+.field-hint.bad { color: var(--err); }
+
+/* 机器二选一 */
+.machine-seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.machine-btn {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  padding: 9px 11px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel-2); color: var(--muted);
+  font-size: 11.5px; text-align: left;
+  transition: border-color .15s ease, background .15s ease, transform .15s ease;
+}
+.machine-btn b {
+  font-size: 15px; letter-spacing: .4px; color: var(--text); font-weight: 700;
+}
+.machine-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.machine-btn:hover { border-color: var(--accent-line); transform: translateY(-1px); }
+.machine-btn.active {
+  border-color: var(--accent); background: var(--accent-soft); color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(59, 167, 245, .12);
+}
+.machine-btn.active b { color: var(--accent); }
+
+/* 执行位置 */
+.seg { display: flex; gap: 6px; }
+.seg button {
+  flex: 1; padding: 6px 8px; font-size: 12px;
+  border-radius: 8px; border: 1px solid var(--btn-border);
+  background: var(--btn-bg); color: var(--muted);
+}
+.seg button.active {
+  color: var(--accent); border-color: var(--accent);
+  background: var(--accent-soft); font-weight: 600;
+}
+
+/* 高级设置折叠 */
+.adv {
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel-2); padding: 8px 10px; margin-bottom: 12px;
+}
+.adv summary {
+  cursor: pointer; font-size: 12.5px; color: var(--muted);
+  display: flex; align-items: center; gap: 6px;
+  list-style: none; user-select: none;
+}
+.adv summary::-webkit-details-marker { display: none; }
+.adv summary::before { content: "▸"; transition: transform .15s ease; }
+.adv[open] summary::before { transform: rotate(90deg); }
+.adv-body { padding-top: 10px; }
+.adv-body .field { margin-bottom: 10px; }
+.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+/* 依赖提示 */
+.dep-warn {
+  border: 1px solid var(--stage-error-line);
+  background: var(--stage-error-bg);
+  color: var(--stage-error-text);
+  border-radius: 10px; padding: 9px 10px;
+  font-size: 12px; line-height: 1.55; margin-bottom: 10px;
+}
+
+button.danger { color: var(--err); border-color: var(--err); }
+button.danger:hover:not(:disabled) { background: var(--stage-error-bg); }
+
+.pipe-meta {
+  min-height: 16px;
+  font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+}
+.pipeline-log { height: 38vh; min-height: 220px; }
+.src-badge {
+  display: inline-block; margin-right: 6px;
+  padding: 0 6px; border-radius: 5px;
+  font-size: 10.5px;
+  color: var(--accent); background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+}
+
+/* 产物 */
+.sum-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 9px; }
+.sum-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11.5px; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
+}
+.sum-chip b { color: var(--text); font-size: 12.5px; }
+.sum-chip.right { border-color: rgba(18, 133, 90, .45); color: var(--ok); }
+.sum-chip.mistake { border-color: rgba(198, 45, 45, .45); color: var(--err); }
+.sum-chip.miss { border-color: rgba(168, 106, 11, .45); color: var(--warn); }
+.sum-chip.LouXuan { border-color: var(--accent-line); color: var(--accent); }
+
+.artifact-list { display: flex; flex-direction: column; gap: 6px; }
+.artifact-row {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: 8px; align-items: center;
+  padding: 7px 9px;
+  border: 1px solid var(--line); border-radius: 9px;
+  background: var(--panel-2);
+}
+.artifact-info { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.artifact-info b {
+  font-family: var(--mono); font-size: 12px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+@media (max-width: 1180px) {
+  .pipeline-layout { grid-template-columns: 1fr; }
+  .pipeline-log { height: 40vh; }
+}
+@media (max-width: 980px) {
+  .nav-tabs { order: 3; width: 100%; justify-content: center; }
+  .addr-card { margin: 12px 14px; }
+  .addr-row { grid-template-columns: auto minmax(0, 1fr); }
+  .addr-row button { grid-column: 2; justify-self: start; }
+  .artifact-row { grid-template-columns: auto minmax(0, 1fr); }
+  .artifact-row a { grid-row: 2; }
+}
+
+/* ---------- 第二页：环境检测面板 ---------- */
+.env-tools {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 8px; flex-wrap: wrap;
+}
+.env-panel {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+  max-height: 280px;
+  overflow: auto;
+  animation: addrIn .2s ease both;
+}
+.env-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; font-size: 12px; color: var(--text); margin-bottom: 4px;
+}
+.env-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 6px 6px; border-radius: 8px;
+  border-top: 1px dashed var(--line-soft);
+}
+.env-row:first-of-type { border-top: none; }
+.env-row.recommended {
+  background: linear-gradient(90deg, var(--accent-soft), transparent 70%);
+}
+.env-path {
+  flex: 1 1 220px; min-width: 0;
+  font-family: var(--mono); font-size: 11.5px;
+  color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.env-ver {
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  white-space: nowrap;
+}
+.env-recommend {
+  font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+  color: var(--accent); background: var(--accent-soft);
+  border: 1px solid var(--accent-line); white-space: nowrap;
+}
+.dep-chip {
+  font-size: 11px; padding: 1px 8px; border-radius: 999px;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dep-chip.ok {
+  color: var(--ok); border: 1px solid rgba(18, 133, 90, .45);
+  background: rgba(18, 133, 90, .06);
+}
+.dep-chip.bad {
+  color: var(--err); border: 1px solid rgba(198, 45, 45, .40);
+  background: rgba(198, 45, 45, .06);
+}
+.env-use { white-space: nowrap; }
+.param-panel input.flash {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(59, 167, 245, .22);
+}
+
+/* ============================================================
+   页内视图切换：报告台以 iframe 常驻，切过去再切回来不卸载首页，
+   部署日志 / 终端输出 / 事件流都不会被清掉
+   ============================================================ */
+button.nav-tab {
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font-family: inherit;
+}
+.view-pane[hidden] { display: none !important; }
+#viewPipeline { margin: 0; }
+#pipeFrame {
+  display: block;
+  width: 100%;
+  height: calc(100vh - 56px);   /* JS 会按顶栏实际高度再校正一次 */
+  border: 0;
+  background: var(--bg);
+}
+/* 内嵌在首页里时，报告台自己的顶栏不显示，避免两层导航 */
+body.embed-view .topbar { display: none !important; }
+
+/* 目录项被截断时的提示行 */
+.dir-more {
+  padding: 6px 10px;
+  font-size: 11.5px;
+  opacity: .8;
 }
