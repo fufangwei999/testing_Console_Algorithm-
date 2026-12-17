@@ -12,6 +12,9 @@
     pkgSearch: $("pkgSearch"),
     pkgCount: $("pkgCount"),
     pkgNote: $("pkgNote"),
+    btnSortTime: $("btnSortTime"),
+    btnSortSize: $("btnSortSize"),
+    pkgLoadState: $("pkgLoadState"),
     btnPkgRefresh: $("btnPkgRefresh"),
     btnDry: $("btnDry"),
     btnDeploy: $("btnDeploy"),
@@ -41,6 +44,10 @@
     btnBrowse: $("btnBrowse"),
     btnCopyMode: $("btnCopyMode"),
     dirList: $("dirList"),
+    dirSearch: $("dirSearch"),
+    btnDirDeep: $("btnDirDeep"),
+    btnDirClear: $("btnDirClear"),
+    dirSearchInfo: $("dirSearchInfo"),
     btnStop: $("btnStop"),
     lockTip: $("lockTip"),
     lockTipText: $("lockTipText"),
@@ -62,10 +69,20 @@
     cfg: null,
     stages: [],
     packages: [],
+    pkgSort: (() => {          // time | size：记住上次选择
+      try { return localStorage.getItem("pkg-sort") === "size" ? "size" : "time"; }
+      catch (e) { return "time"; }
+    })(),
+    pkgTotal: 0,               // 服务端过滤后的总数（分页显示用）
+    pkgLoading: false,
+    pkgSeq: 0,                 // 包列表请求序号：旧响应回来一律丢弃
+    pkgCtrl: null,             // 当前包列表请求的 AbortController
     selected: null,
     deployTaskId: null,
     deploySource: null,
     reattaching: false,  // 本页是否在「接回」别的页面/上次的部署任务
+    progressLatest: null, // 进度事件只留最新一条，按帧合并写 DOM
+    progressRaf: 0,
     target: "",          // 当前终端对应的服务器
     targets: [],
     sessions: {},        // 服务器名 -> 会话（cwd / 任务 / 输出元素 / 历史）
@@ -259,14 +276,19 @@
     let raf = 0, chars = 0, saveTimer = 0;
     let lines = key ? readStoredLog(key) : [];
 
-    function save() {
+    let savedLen = -1;        // 上次落盘的行数：没新增就不重复序列化
+    function save(force) {
       saveTimer = 0;
+      if (!key) return;
+      if (!force && lines.length === savedLen) return;
       writeStoredLog(key, lines);
+      savedLen = lines.length;
     }
 
     function scheduleSave() {
       if (!key || saveTimer) return;
-      saveTimer = setTimeout(save, 400);   // 逐行写 sessionStorage 太费，攒一下
+      // 部署期日志增长很快，2 秒写一次足够；切页/隐藏时会强制落盘
+      saveTimer = setTimeout(save, 2000);
     }
 
     function flush() {
@@ -314,6 +336,7 @@
       pending.length = 0;
       chars = 0;
       lines = [];
+      savedLen = 0;
       if (raf) { cancelAnimationFrame(raf); raf = 0; }
       if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
       node.textContent = "";
@@ -405,6 +428,80 @@
   }
 
   // ---------- 包列表 ----------
+  const PKG_PAGE = 100;                 // 每批渲染/请求的条数
+  const PKG_SORT_KEY = "pkg-sort";      // 排序选择记忆
+
+  function fmtAbsTime(ts) {
+    if (!ts) return "无修改时间";
+    const d = new Date(ts * 1000);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} `
+      + `${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function fmtRelTime(ts) {
+    if (!ts) return "-";
+    const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+    if (s < 60) return "刚刚";
+    if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+    if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+    if (s < 86400 * 30) return `${Math.floor(s / 86400)} 天前`;
+    if (s < 86400 * 365) return `${Math.floor(s / (86400 * 30))} 个月前`;
+    return `${Math.floor(s / (86400 * 365))} 年前`;
+  }
+
+  function escHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+  }
+
+  function pkgItemHtml(p) {
+    const abs = fmtAbsTime(p.mtime);
+    return `
+        <span class="name">${escHtml(p.name)}${p.is_tar ? '<span class="tag">tar</span>' : ""}</span>
+        <span class="time" title="${escHtml(abs)}">${fmtRelTime(p.mtime)}</span>
+        <span class="size">${fmtSize(p.size)}</span>
+        <span class="meta">${escHtml(p.path)}</span>`;
+  }
+
+  function makePkgItem(p) {
+    const li = document.createElement("li");
+    li.className = "pkg-item";
+    li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", state.selected === p.rel ? "true" : "false");
+    li.dataset.rel = p.rel;
+    li.tabIndex = 0;
+    li.innerHTML = pkgItemHtml(p);
+    const pick = () => {
+      // 用 rel（含子目录）当选中值：桶里同名包在不同目录时也能区分
+      state.selected = p.rel;
+      updateSelection();
+      syncActions();
+    };
+    li.addEventListener("click", pick);
+    li.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); }
+    });
+    return li;
+  }
+
+  function updateSelection() {
+    el.pkgList.querySelectorAll(".pkg-item").forEach((li) => {
+      li.setAttribute("aria-selected", li.dataset.rel === state.selected ? "true" : "false");
+    });
+  }
+
+  function updatePkgCount() {
+    if (!state.pkgTotal) {
+      el.pkgCount.textContent = "0 个";
+      return;
+    }
+    el.pkgCount.textContent = state.pkgTotal > state.packages.length
+      ? `${state.packages.length} / ${state.pkgTotal} 个`
+      : `${state.pkgTotal} 个`;
+  }
+
   function renderPackages() {
     el.pkgList.innerHTML = "";
     if (!state.packages.length) {
@@ -412,46 +509,91 @@
       li.className = "pkg-item pkg-empty";
       li.innerHTML = '<span class="name">没有匹配的包</span>';
       el.pkgList.appendChild(li);
+      updatePkgCount();
       return;
     }
-    state.packages.forEach((p) => {
-      const li = document.createElement("li");
-      li.className = "pkg-item";
-      li.setAttribute("role", "option");
-      li.setAttribute("aria-selected", state.selected === p.rel ? "true" : "false");
-      li.tabIndex = 0;
-      li.innerHTML = `
-        <span class="name">${p.name}${p.is_tar ? '<span class="tag">tar</span>' : ""}</span>
-        <span class="size">${fmtSize(p.size)}</span>
-        <span class="meta">${p.path}</span>`;
-      const pick = () => {
-        // 用 rel（含子目录）当选中值：桶里同名包在不同目录时也能区分
-        state.selected = p.rel;
-        renderPackages();
-        syncActions();
-      };
-      li.addEventListener("click", pick);
-      li.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); }
-      });
-      el.pkgList.appendChild(li);
-    });
-    el.pkgCount.textContent = `${state.packages.length} 个`;
+    const frag = document.createDocumentFragment();
+    state.packages.forEach((p) => frag.appendChild(makePkgItem(p)));
+    el.pkgList.appendChild(frag);
+    updatePkgCount();
   }
 
-  async function loadPackages(refresh = false) {
-    el.pkgCount.textContent = "加载中…";
-    try {
-      const kw = encodeURIComponent(el.pkgSearch.value.trim());
-      const data = await api(`/api/packages?kw=${kw}${refresh ? "&refresh=1" : ""}`);
-      state.packages = data.items || [];
-      renderPackages();
-    } catch (e) {
-      state.packages = [];
-      renderPackages();
-      el.pkgCount.textContent = "失败";
-      toast(`读取包列表失败：${e.message}`, "err");
+  function appendPackages(list) {
+    if (!list.length) return;
+    const frag = document.createDocumentFragment();
+    list.forEach((p) => frag.appendChild(makePkgItem(p)));
+    el.pkgList.appendChild(frag);
+    updatePkgCount();
+  }
+
+  // reset=true：从第一批重新加载（搜索/排序/刷新）；false：滚动到底续加载
+  // 搜索/排序/刷新会打断上一次未返回的请求，避免旧请求卡住后“一直在加载中”
+  async function loadPackages(refresh = false, reset = true) {
+    if (!reset && state.pkgLoading) return;
+    const seq = ++state.pkgSeq;
+    if (reset && state.pkgCtrl) {
+      try { state.pkgCtrl.abort(); } catch (e) { /* 忽略 */ }
     }
+    const ctrl = new AbortController();
+    state.pkgCtrl = ctrl;
+    state.pkgLoading = true;
+    const offset = reset ? 0 : state.packages.length;
+    if (reset) el.pkgCount.textContent = "加载中…";
+    else setText(el.pkgLoadState, "加载中…");
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, 30000);
+    try {
+      const kwRaw = el.pkgSearch.value.trim();
+      if (kwRaw && state.pkgSort !== "time") {
+        state.pkgSort = "time";        // 搜索时按最近更新倒序（由近到远）
+        syncSortBtns();
+      }
+      const kw = encodeURIComponent(kwRaw);
+      const data = await api(`/api/packages?kw=${kw}&sort=${state.pkgSort}`
+        + `&offset=${offset}&limit=${PKG_PAGE}${refresh ? "&refresh=1" : ""}`,
+        { signal: ctrl.signal, cache: "no-store" });
+      if (seq !== state.pkgSeq) return;       // 已被更新的请求取代
+      const items = data.items || [];
+      state.pkgTotal = Number(data.total || items.length);
+      if (reset) {
+        state.packages = items;
+        renderPackages();
+        el.pkgList.scrollTop = 0;
+      } else {
+        state.packages = state.packages.concat(items);
+        appendPackages(items);
+      }
+      setText(el.pkgLoadState, data.stale ? "服务器A 暂不可用，显示上次缓存" : "");
+      if (data.stale && reset) toast("服务器A 暂不可用，已展示上次缓存", "");
+    } catch (e) {
+      if (seq !== state.pkgSeq) return;       // 已被中断/取代，交给新请求处理
+      if (reset) {
+        state.packages = [];
+        state.pkgTotal = 0;
+        renderPackages();
+      }
+      el.pkgCount.textContent = "失败";
+      toast(timedOut ? "读取包列表超时，请重试" : `读取包列表失败：${e.message}`, "err");
+    } finally {
+      clearTimeout(timer);
+      if (seq === state.pkgSeq) {
+        state.pkgLoading = false;
+        if (state.pkgCtrl === ctrl) state.pkgCtrl = null;
+      }
+    }
+  }
+
+  function setPkgSort(sort) {
+    state.pkgSort = sort === "size" ? "size" : "time";
+    try { localStorage.setItem(PKG_SORT_KEY, state.pkgSort); } catch (e) { /* 忽略 */ }
+    syncSortBtns();
+    loadPackages(false, true);
+  }
+
+  function syncSortBtns() {
+    if (!el.btnSortTime) return;
+    el.btnSortTime.setAttribute("aria-pressed", state.pkgSort === "time" ? "true" : "false");
+    el.btnSortSize.setAttribute("aria-pressed", state.pkgSort === "size" ? "true" : "false");
   }
 
   // ---------- 流水线 ----------
@@ -499,8 +641,9 @@
     el.stages.querySelectorAll(".stage").forEach((n) => n.classList.remove("active", "done", "error"));
     el.flowState.textContent = "执行中";
     el.progressWrap.hidden = true;
-    el.progressBar.style.width = "0%";
+    el.progressBar.style.transform = "scaleX(0)";
     el.progressText.textContent = "";
+    state.progressLatest = null;
     el.planBox.hidden = true;
     el.planText.textContent = "";
     if (el.dataDirBox) el.dataDirBox.hidden = true;
@@ -524,28 +667,36 @@
       (it) => it.kind === "test" && it.resource === `target:${s.name}`) || null;
   }
 
-  // 本机在跑测试指令时锁住输入框并显示倒计时
+  // 只在内容真的变了才写 DOM：倒计时每秒走一次，避免无意义的样式失效
+  function setText(node, text) {
+    if (node && node.textContent !== text) node.textContent = text;
+  }
+
+  // 本机在跑测试指令时锁住输入框并显示倒计时（幂等：重复调用不产生额外重排）
   function syncTermLock() {
     const tl = testLock();
     const s = activeSession();
     if (!s) return;
     const running = !!s.taskId;
     if (tl) {
-      el.termLockTip.hidden = false;
-      el.termLockText.textContent =
-        `${tl.owner} 正在执行 ${tl.note || "测试指令"}，预计 ${fmtLeft(tl)}后可输入`;
-      el.btnTermForce.hidden = false;
-      el.btnTermForce.dataset.taskId = tl.task_id;
+      if (el.termLockTip.hidden) el.termLockTip.hidden = false;
+      setText(el.termLockText,
+        `${tl.owner} 正在执行 ${tl.note || "测试指令"}，预计 ${fmtLeft(tl)}后可输入`);
+      if (el.btnTermForce.hidden) el.btnTermForce.hidden = false;
+      if (el.btnTermForce.dataset.taskId !== tl.task_id) {
+        el.btnTermForce.dataset.taskId = tl.task_id;
+      }
       if (!running) {
-        el.termInput.disabled = true;
-        el.termInput.placeholder = `${fmtLeft(tl)}后可输入命令`;
+        if (!el.termInput.disabled) el.termInput.disabled = true;
+        const ph = `${fmtLeft(tl)}后可输入命令`;
+        if (el.termInput.placeholder !== ph) el.termInput.placeholder = ph;
       }
     } else {
-      el.termLockTip.hidden = true;
-      el.btnTermForce.hidden = true;
-      el.btnTermForce.dataset.taskId = "";
+      if (!el.termLockTip.hidden) el.termLockTip.hidden = true;
+      if (!el.btnTermForce.hidden) el.btnTermForce.hidden = true;
+      if (el.btnTermForce.dataset.taskId) el.btnTermForce.dataset.taskId = "";
       if (!running) {
-        el.termInput.disabled = false;
+        if (el.termInput.disabled) el.termInput.disabled = false;
         if (el.termInput.placeholder.indexOf("后可输入命令") >= 0) {
           el.termInput.placeholder = TERM_PLACEHOLDER;
         }
@@ -559,18 +710,24 @@
     return `${s} 秒`;
   }
 
+  // 每秒只刷新「会变的文字」，不碰按钮与结构（syncActions 留到锁集合变化时）
+  function updateLockText() {
+    const lb = lockFor("");
+    if (lb && !el.lockTip.hidden) {
+      setText(el.lockTipText, lb.kind === "test"
+        ? `${lb.owner} 正在执行测试指令，预计 ${fmtLeft(lb)}后可部署`
+        : (lb.awaiting_confirm
+            ? `${lb.owner} 的任务正在等待人工确认，${fmtLeft(lb)}后自动释放`
+            : `${lb.owner} 正在执行部署，预计 ${fmtLeft(lb)}后可执行（卡住会超时自动释放）`));
+    }
+    syncTermLock();
+  }
+
+  // 完整刷新：结构 + 文本 + 按钮可用性。只在锁集合变化（setLocks）时调用
   function renderLockUi() {
     const lb = lockFor("");
     if (lb) {
       el.lockTip.hidden = false;
-      if (lb.kind === "test") {
-        el.lockTipText.textContent =
-          `${lb.owner} 正在执行测试指令，预计 ${fmtLeft(lb)}后可部署`;
-      } else {
-        el.lockTipText.textContent = lb.awaiting_confirm
-          ? `${lb.owner} 的任务正在等待人工确认，${fmtLeft(lb)}后自动释放`
-          : `${lb.owner} 正在执行部署，预计 ${fmtLeft(lb)}后可执行（卡住会超时自动释放）`;
-      }
       el.btnForce.hidden = false;
       el.btnForce.dataset.taskId = lb.task_id;
     } else {
@@ -578,8 +735,8 @@
       el.btnForce.hidden = true;
       el.btnForce.dataset.taskId = "";
     }
+    updateLockText();
     syncActions();
-    syncTermLock();
   }
 
   function setLocks(list) {
@@ -632,7 +789,7 @@
     (state.locks || []).forEach((it) => {
       if (it._left > 0) { it._left -= 1; changed = true; }
     });
-    if (changed) renderLockUi();
+    if (changed) updateLockText();     // 只走文字，不重刷按钮
   }
 
   // 任一网页完成/放弃/被回收，这里立刻恢复按钮，不用手动刷新
@@ -760,6 +917,24 @@
     el.dataDirBox.hidden = false;
   }
 
+  // 进度事件可能每秒几十条：只记住最新一条，一帧最多写一次 DOM
+  function renderProgress(ev) {
+    state.progressLatest = ev;
+    if (state.progressRaf) return;
+    state.progressRaf = requestAnimationFrame(() => {
+      state.progressRaf = 0;
+      const p = state.progressLatest;
+      if (!p) return;
+      const total = Number(p.total) || 0;
+      const done = Number(p.done) || 0;
+      const pct = total > 0 ? Math.min(100, (done * 100) / total) : 0;
+      if (el.progressWrap.hidden) el.progressWrap.hidden = false;
+      el.progressBar.style.transform = `scaleX(${(pct / 100).toFixed(4)})`;
+      el.progressText.textContent =
+        `${p.label}  ${fmtSize(done)} / ${fmtSize(total)}  ${pct.toFixed(0)}%`;
+    });
+  }
+
   function attachDeployStream(taskId) {
     if (state.deploySource) {
       try { state.deploySource.close(); } catch (e) { /* 已断开 */ }
@@ -768,12 +943,7 @@
       result: (ev) => renderAddrBox(ev),
       log: (ev) => appendLine(el.logConsole, ev.msg, ev.level),
       phase: (ev) => setStage(ev.phase),
-      progress: (ev) => {
-        el.progressWrap.hidden = false;
-        const pct = ev.total > 0 ? Math.min(100, (ev.done * 100) / ev.total) : 0;
-        el.progressBar.style.width = `${pct.toFixed(1)}%`;
-        el.progressText.textContent = `${ev.label}  ${fmtSize(ev.done)} / ${fmtSize(ev.total)}  ${pct.toFixed(0)}%`;
-      },
+      progress: (ev) => renderProgress(ev),
       plan: (ev) => {
         el.planBox.hidden = false;
         el.planText.textContent = (ev.lines || []).join("\n").trim();
@@ -889,6 +1059,8 @@
       items: [],
       total: 0,          // 目录项总数（后端可能截断）
       truncated: false,
+      q: "",             // 本层过滤关键字
+      deep: null,        // 深度搜索结果 {items, kw, path, truncated, timeout}
       meta: "",
       dirLoaded: false,
       hist: loadHist(t.name),
@@ -967,6 +1139,10 @@
   function switchTarget(name) {
     if (!state.sessions[name] || state.target === name) return;
     state.target = name;
+    // 每台服务器各自记住搜索态；切过去时同步输入框与深度按钮
+    const sess = state.sessions[name];
+    if (el.dirSearch) el.dirSearch.value = sess.q || "";
+    if (el.btnDirDeep) el.btnDirDeep.setAttribute("aria-pressed", sess.deep ? "true" : "false");
     renderTabs();
     syncTermUI();
     if (!state.sessions[name].dirLoaded) refreshDir(name);
@@ -1107,25 +1283,74 @@
     if (activeSession()) renderDir();
   }
 
+  // 目录项统一成 {name,label,dir,size,abs,deep}：本层过滤与深度结果共用一套渲染
+  function visibleEntries(s) {
+    if (s.deep) {
+      const base = String(s.deep.path || "").replace(/\/$/, "");
+      return (s.deep.items || []).map((it) => ({
+        name: it.name || it.rel,
+        label: it.rel,
+        dir: !!it.dir,
+        size: it.size,
+        abs: `${base}/${it.rel}`,
+        deep: true,
+      }));
+    }
+    const q = (s.q || "").toLowerCase();
+    const here = String(s.cwd || "").replace(/\/$/, "");
+    return (s.items || [])
+      .filter((it) => !q || String(it.name).toLowerCase().includes(q))
+      .map((it) => ({
+        name: it.name,
+        label: it.name,
+        dir: !!it.dir,
+        size: it.size,
+        abs: `${here}/${it.name}`,
+        deep: false,
+      }));
+  }
+
+  function updateDirSearchInfo(s, shown) {
+    if (!el.dirSearchInfo) return;
+    if (s.deep) {
+      const bits = [`深度搜索「${s.deep.kw}」：${shown} 条`];
+      if (s.deep.truncated) bits.push("结果已截断");
+      if (s.deep.timeout) bits.push("已超时，结果不完整");
+      setText(el.dirSearchInfo, bits.join(" · "));
+      return;
+    }
+    const q = (s.q || "").trim();
+    setText(el.dirSearchInfo, q ? `匹配 ${shown} / 共 ${(s.items || []).length}` : "");
+  }
+
   function renderDir() {
     const s = activeSession();
     if (!s) return;
     el.dirList.innerHTML = "";
-    if (!s.dirLoaded) { el.dirList.textContent = "加载中…"; return; }
-    if (!s.items.length) { el.dirList.textContent = "空目录"; return; }
+    if (!s.dirLoaded && !s.deep) { el.dirList.textContent = "加载中…"; return; }
+    const entries = visibleEntries(s);
+    updateDirSearchInfo(s, entries.length);
+    if (!entries.length) {
+      el.dirList.textContent = s.deep
+        ? `没有匹配「${s.deep.kw}」的项`
+        : ((s.q || "").trim() ? "无匹配项" : "空目录");
+      return;
+    }
     const frag = document.createDocumentFragment();
-    s.items.forEach((it) => {
+    entries.forEach((it) => {
       const b = document.createElement("button");
       b.type = "button";
       b.className = `dir-item${it.dir ? " dir" : ""}`;
-      b.textContent = `${it.dir ? "📁" : "📄"} ${it.name}`;
-      const here = s.cwd.replace(/\/$/, "");
+      b.textContent = `${it.dir ? "📁" : "📄"} ${it.label}`;
+      const full = it.abs;
       if (it.dir) {
         b.title = state.copyMode
           ? `Ctrl+点击复制名称，右键复制完整路径：${it.name}`
-          : state.quick
-            ? `Shift/Ctrl+点击填入命令：${it.name}（右键复制名称）`
-            : `进入 ${it.name}（右键复制名称）`;
+          : it.deep
+            ? `进入 ${it.label}（右键复制名称）`
+            : state.quick
+              ? `Shift/Ctrl+点击填入命令：${it.name}（右键复制名称）`
+              : `进入 ${it.label}（右键复制名称）`;
         b.addEventListener("click", async (e) => {
           // 复制模式：Ctrl+点 = 复制名称，不进目录
           if ((e.ctrlKey || e.metaKey) && state.copyMode) {
@@ -1133,12 +1358,12 @@
             await copyAndToast(it.name, `已复制名称：${it.name}`);
             return;
           }
-          // 模板模式下 Shift 或 Ctrl 点文件夹 = 把它当第三参数补全
-          if ((e.shiftKey || e.ctrlKey || e.metaKey) && state.quick) {
+          // 模板模式下 Shift 或 Ctrl 点文件夹 = 把它当第三参数补全（深度结果不参与）
+          if (!it.deep && (e.shiftKey || e.ctrlKey || e.metaKey) && state.quick) {
             e.preventDefault();
             if (await pickQuickFile(it.name)) return;
           }
-          gotoPath(`${here}/${it.name}`);
+          gotoPath(full);
         });
       } else {
         const sz = document.createElement("span");
@@ -1147,17 +1372,18 @@
         b.appendChild(sz);
         b.title = state.copyMode
           ? `Ctrl+点击复制名称，右键复制完整路径：${it.name}`
-          : state.quick
-            ? `${it.name}（点击填入命令，右键复制名称）`
-            : `${it.name}  ${fmtSize(it.size)}（点击复制路径，右键复制名称）`;
+          : it.deep
+            ? `${it.label}（点击复制路径，右键复制名称）`
+            : state.quick
+              ? `${it.name}（点击填入命令，右键复制名称）`
+              : `${it.name}  ${fmtSize(it.size)}（点击复制路径，右键复制名称）`;
         b.addEventListener("click", async (e) => {
           if ((e.ctrlKey || e.metaKey) && state.copyMode) {
             e.preventDefault();
             await copyAndToast(it.name, `已复制名称：${it.name}`);
             return;
           }
-          if (await pickQuickFile(it.name)) return;   // 模板模式：补全命令
-          const full = `${here}/${it.name}`;
+          if (!it.deep && await pickQuickFile(it.name)) return;   // 模板模式：补全命令
           await copyAndToast(full, `已复制：${full}`);
         });
       }
@@ -1165,19 +1391,84 @@
       b.addEventListener("contextmenu", async (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const full = `${here}/${it.name}`;
         const text = state.copyMode ? full : it.name;
         await copyAndToast(text, `已复制${state.copyMode ? "路径" : "名称"}：${text}`);
       });
       frag.appendChild(b);
     });
-    if (s.truncated) {
+    if (s.deep) {
+      const tip = document.createElement("div");
+      tip.className = "hint dir-more";
+      tip.textContent = `深度搜索范围：${s.deep.path}（最多 3 层）`;
+      frag.appendChild(tip);
+    } else if (s.truncated) {
       const tip = document.createElement("div");
       tip.className = "hint dir-more";
       tip.textContent = `共 ${s.total} 项，仅显示前 ${s.items.length} 项（其余请用命令行 ls 查看）`;
       frag.appendChild(tip);
     }
     el.dirList.appendChild(frag);
+  }
+
+  // 切换目录/服务器/刷新时清掉搜索态，避免残留上一次的结果
+  function resetDirSearch(sess, clearInput) {
+    if (!sess) return;
+    sess.q = "";
+    sess.deep = null;
+    if (clearInput && el.dirSearch) el.dirSearch.value = "";
+    if (el.btnDirDeep) el.btnDirDeep.setAttribute("aria-pressed", "false");
+  }
+
+  // 深度搜索：在目标机上递归查找（只读，限 ai_parent 之下）
+  async function runDeepSearch() {
+    const s = activeSession();
+    if (!s) return;
+    const kw = (el.dirSearch.value || "").trim();
+    if (!kw) { toast("先输入要搜索的关键字", "err"); el.dirSearch.focus(); return; }
+    const path = String(s.cwd || s.base || "").replace(/\/$/, "");
+    el.btnDirDeep.setAttribute("aria-pressed", "true");
+    setText(el.dirSearchInfo, "深度搜索中…");
+    try {
+      const d = await api(`/api/search?target=${encodeURIComponent(s.name)}`
+        + `&path=${encodeURIComponent(path)}`
+        + `&kw=${encodeURIComponent(kw)}&depth=3&limit=200`);
+      s.deep = {
+        items: d.items || [],
+        kw: d.kw || kw,
+        path: d.path || path,
+        truncated: !!d.truncated,
+        timeout: !!d.timeout,
+      };
+      s.q = kw;
+      if (state.target === s.name) {
+        el.dirList.hidden = false;      // 结果要能看见（首次进入目录时列表可能是隐藏的）
+        renderDir();
+      }
+      if (d.timeout) toast("深度搜索超时，已返回部分结果", "");
+    } catch (e) {
+      el.btnDirDeep.setAttribute("aria-pressed", "false");
+      setText(el.dirSearchInfo, "");
+      toast(`深度搜索失败：${e.message}`, "err");
+    }
+  }
+
+  function toggleDeepSearch() {
+    const s = activeSession();
+    if (!s) return;
+    if (s.deep) {                    // 关掉深度结果，回到本层过滤
+      s.deep = null;
+      el.btnDirDeep.setAttribute("aria-pressed", "false");
+      renderDir();
+      return;
+    }
+    runDeepSearch();
+  }
+
+  function clearDirSearch(render) {
+    const s = activeSession();
+    if (!s) return;
+    resetDirSearch(s, true);
+    if (render) renderDir();
   }
 
   async function refreshDir(name) {
@@ -1195,8 +1486,13 @@
       sess.dirLoaded = true;
       sess.total = Number(data.total || (data.items || []).length);
       sess.truncated = !!data.truncated;
+      sess.deep = null;                    // 刷新后不再展示上一次的深度结果
       if (data.path) sess.cwd = data.path;
-      if (isActive()) { renderCrumbs(); renderDir(); }
+      if (isActive()) {
+        el.btnDirDeep.setAttribute("aria-pressed", "false");
+        renderCrumbs();
+        renderDir();
+      }
     } catch (e) {
       if (isActive()) el.dirList.textContent = `读取失败：${e.message}`;
     }
@@ -1207,6 +1503,7 @@
     if (!s || !path) return;
     // 模板保留：命令里的 ./Ai/det/Yy 是固定前缀，换目录不影响拼接
     s.cwd = path;
+    resetDirSearch(s, true);      // 换目录：搜索关键字与深度结果都清掉
     renderCrumbs();
     refreshDir(s.name);
   }
@@ -1346,6 +1643,8 @@
         out: (ev) => pushTermOut(s, ev.text),
         log: (ev) => appendLine(s.out, ev.msg,
           ev.level === "ERROR" ? "ERROR" : (ev.level === "WARNING" ? "WARNING" : "sys")),
+        // 命令正常结束后，后端从日志提取出输出图像绝对路径 → 更新数据目录卡片
+        data_dir: (ev) => renderAddrBox(ev),
         exit: (ev) => {
           flushTermBuf(s);
           s.meta = `退出码 ${ev.rc}`;
@@ -1493,7 +1792,7 @@
     el.btnReload.addEventListener("click", async () => {
       try {
         await loadConfig();
-        loadPackages(true);
+        loadPackages(true, true);
         refreshDir(state.target);
         toast("状态已刷新", "ok");
       } catch (e) { toast(e.message, "err"); }
@@ -1506,11 +1805,40 @@
       window.location.href = "/login";
     });
 
-    el.btnPkgRefresh.addEventListener("click", () => loadPackages(true));
+    el.btnPkgRefresh.addEventListener("click", () => loadPackages(true, true));
     el.pkgSearch.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") { e.preventDefault(); loadPackages(true); }
+      if (e.key === "Enter") { e.preventDefault(); loadPackages(true, true); }
     });
-    el.pkgSearch.addEventListener("input", () => renderPackages());
+    // 输入即搜（250ms 防抖），不再要求回车；回车仍然立即刷新
+    let pkgSearchTimer = 0;
+    el.pkgSearch.addEventListener("input", () => {
+      clearTimeout(pkgSearchTimer);
+      pkgSearchTimer = setTimeout(() => loadPackages(false, true), 250);
+    });
+
+    el.btnSortTime.addEventListener("click", () => {
+      if (state.pkgSort !== "time") setPkgSort("time");
+    });
+    el.btnSortSize.addEventListener("click", () => {
+      if (state.pkgSort !== "size") setPkgSort("size");
+    });
+    // 滚到底自动加载下一批（服务端分页，每批 100 条）
+    el.pkgList.addEventListener("scroll", () => {
+      if (state.pkgLoading || state.packages.length >= state.pkgTotal) return;
+      if (el.pkgList.scrollTop + el.pkgList.clientHeight >= el.pkgList.scrollHeight - 60) {
+        loadPackages(false, false);
+      }
+    });
+    // 相对时间每分钟自动刷新（只改文字，不重建列表）
+    setInterval(() => {
+      if (!state.packages.length) return;
+      const map = new Map(state.packages.map((p) => [p.rel, p]));
+      el.pkgList.querySelectorAll(".pkg-item").forEach((li) => {
+        const p = map.get(li.dataset.rel);
+        const node = li.querySelector(".time");
+        if (p && node) node.textContent = fmtRelTime(p.mtime);
+      });
+    }, 60000);
 
     el.btnDry.addEventListener("click", () => startDeploy(true));
     el.btnDeploy.addEventListener("click", () => startDeploy(false));
@@ -1603,6 +1931,28 @@
     el.btnCopyMode.addEventListener("click", () => setCopyMode(!state.copyMode));
     updateCopyBtn();
 
+    // 目录搜索：默认只过滤本层（纯前端），「深度搜索」才走远端递归
+    let searchTimer = 0;
+    el.dirSearch.addEventListener("input", () => {
+      const s = activeSession();
+      if (!s) return;
+      const v = el.dirSearch.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        s.q = v.trim();
+        s.deep = null;              // 改了关键字就退出上一次的深度结果
+        el.btnDirDeep.setAttribute("aria-pressed", "false");
+        renderDir();
+      }, 120);
+    });
+    el.dirSearch.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      clearDirSearch(true);
+    });
+    el.btnDirClear.addEventListener("click", () => clearDirSearch(true));
+    el.btnDirDeep.addEventListener("click", toggleDeepSearch);
+
     document.querySelectorAll(".chip[data-cmd]").forEach((b) => {
       b.addEventListener("click", (e) => {
         if (e.shiftKey) {
@@ -1646,6 +1996,7 @@
 
     // 终端优先可用，包列表（要拉源仓库列表）放后台，不挡操作
     refreshDir(state.target);
-    loadPackages(false);
+    syncSortBtns();
+    loadPackages(false, true);
   })();
 })();

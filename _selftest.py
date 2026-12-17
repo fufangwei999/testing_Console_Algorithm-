@@ -900,6 +900,8 @@ def main():
             shutil.rmtree(d, ignore_errors=True)
 
     test_pipeline_web()
+    test_dir_search()
+    test_pkg_list()
 
     print("\n" + "=" * 50)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
@@ -907,6 +909,91 @@ def main():
         print("失败项: " + ", ".join(FAIL))
     print("=" * 50)
     return 0 if not FAIL else 1
+
+
+def test_pkg_list():
+    """候选包列表：时间字段、分页、排序、ETag 与旧调用兼容。"""
+    print("\n[服务器A] 候选包列表")
+    import webapp as w
+
+    webapp = w
+    webapp._PKG_CACHE.update(at=0.0, items=[], stale=False)
+    c = webapp.app.test_client()
+
+    d = c.get("/api/packages").get_json() or {}
+    items = d.get("items") or []
+    check("包列表可读", bool(items), str(d)[:200])
+    check("返回 total/offset/limit/sort",
+          all(k in d for k in ("total", "offset", "limit", "sort")), str(d)[:200])
+    check("每项带 mtime 字段",
+          all("mtime" in i for i in items), str(items[:2])[:200])
+    check("本地文件的 mtime 非 0",
+          any(float(i.get("mtime") or 0) > 0 for i in items), str(items[:2])[:200])
+
+    r = c.get("/api/packages?limit=1")
+    d1 = r.get_json() or {}
+    check("limit=1 只返回 1 条", len(d1.get("items") or []) == 1, str(d1)[:160])
+    check("total 不受分页影响", int(d1.get("total") or 0) >= 2, str(d1)[:160])
+    r = c.get("/api/packages?offset=9999")
+    d2 = r.get_json() or {}
+    check("offset 超界返回空页", (d2.get("items") or []) == [], str(d2)[:160])
+
+    dtime = (c.get("/api/packages?sort=time&limit=2").get_json() or {}).get("items") or []
+    if len(dtime) >= 2:
+        check("sort=time 按修改时间倒序",
+              float(dtime[0].get("mtime") or 0) >= float(dtime[1].get("mtime") or 0),
+              str(dtime)[:200])
+    dsize = (c.get("/api/packages?sort=size&limit=2").get_json() or {}).get("items") or []
+    if len(dsize) >= 2:
+        check("sort=size 按体积倒序",
+              int(dsize[0].get("size") or 0) >= int(dsize[1].get("size") or 0),
+              str(dsize)[:200])
+
+    check("非法 limit 被拒绝（400）",
+          c.get("/api/packages?limit=abc").status_code == 400)
+
+    etag = c.get("/api/packages?limit=2").headers.get("ETag") or ""
+    check("响应带 ETag", bool(etag), etag)
+    r304 = c.get("/api/packages?limit=2", headers={"If-None-Match": etag})
+    check("命中 ETag 返回 304", r304.status_code == 304, str(r304.status_code))
+
+
+def test_dir_search():
+    """终端目录搜索：关键字清洗、find 输出解析、接口参数校验。"""
+    print("\n[终端] 目录搜索接口")
+    import webapp as w
+
+    check("关键字里的通配符被清掉", w._search_kw("a*b?c[d]\\e") == "abcde",
+          w._search_kw("a*b?c[d]\\e"))
+    check("关键字长度上限 64", len(w._search_kw("x" * 200)) == 64)
+
+    root = "/data/bin/TEST_x"
+    text = (
+        "/data/bin/TEST_x\n"
+        "d\t4096\t/data/bin/TEST_x/sub\n"
+        "f\t12\t/data/bin/TEST_x/a.txt\n"
+        "f\t0\t/data/bin/TEST_x/sub/b.log\n"
+        "garbage-line\n"
+    )
+    items, truncated = w._parse_search_output(text, root, 200)
+    check("解析出 3 条（忽略根目录与坏行）", len(items) == 3, str(items))
+    check("目录排在文件前面", [i["rel"] for i in items][0] == "sub", str(items))
+    check("相对路径与大小正确",
+          any(i["rel"] == "sub/b.log" and i["size"] == 0 and not i["dir"] for i in items),
+          str(items))
+    items2, truncated2 = w._parse_search_output(text, root, 1)
+    check("超过上限时截断", len(items2) == 1 and truncated2, str(items2))
+
+    client = w.app.test_client()
+    r = client.get("/api/search?kw=")
+    check("空关键字被拒绝（400）", r.status_code == 400, str(r.status_code))
+    r = client.get("/api/search?kw=abc&depth=abc")
+    check("depth 非数字被拒绝（400）", r.status_code == 400, str(r.status_code))
+    r = client.get("/api/search?kw=abc&path=/etc")
+    check("越界路径被拒绝（400）",
+          r.status_code == 400
+          and "目录必须位于" in ((r.get_json() or {}).get("error") or ""),
+          str(r.get_json())[:160])
 
 
 def test_pipeline_web():

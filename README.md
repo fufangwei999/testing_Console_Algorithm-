@@ -55,7 +55,7 @@
 
 **页面一 · 部署控制台**
 
-- 包列表（按名字搜索、手动刷新），预演 dry-run 与正式部署
+- 包列表（按名字搜索、手动刷新、**显示最近更新时间**、默认时间倒序可切按大小、滚动分批加载），预演 dry-run 与正式部署
 - 三阶段确认：`--dry-run` 打印清单 → Web 上「确认执行」→ 才开始写目标机
 - 实时日志（SSE 推送）+ 阶段进度条（预检→匹配→下载→解压→定位→落包→上传→校验→切换→完成）
 - sha256 全量校验、`.bak` 备份 + 保留期清理、失败重试、失败自动回滚
@@ -321,6 +321,7 @@ S3 只用到 ListObjectsV2 / HeadObject / GetObject 三个只读接口，SigV4 �
 
 - 上方 `B / C` 是两台机的独立会话（各自的 cwd、输出、历史），切换互不影响。
 - 目录区：点文件夹进入，点文件把**完整路径**复制走；`↑` 回上级；`↻` 刷新。
+- 目录搜索：输入框默认**只过滤当前目录**（不区分大小写、包含匹配，显示「匹配 N / 共 M」，`Esc` 清空）；点「深度搜索」则在目标机上 `find` 递归查找当前目录下的子项（最多 3 层、最多 200 条、15 秒超时），结果可点目录进入、点文件复制路径，与普通列表操作一致。
 - 快捷指令：`ls -lh`、`df -h`、`nvidia-smi`、进程检查… 点击即执行，`Shift+点击` 只填入不执行。
 - 模板指令：`lyzh_test_execute` / `mainCalPercision` 点一下填入前缀（`./xxx ./Ai/det/Yy ./`），再点上方**文件名**补全后两个参数（第四参数后缀自动从 `./Ai/det/Yy` 读第一个名字）。
 - 复制模式（📋）：开启后 `Ctrl+点` 文件夹 = 复制名称，右键 = 复制完整路径；不开复制模式时右键复制名称。
@@ -408,7 +409,7 @@ python3 pipeline_runner.py --stage all \
 | GET | `/` `/pipeline` | 两个页面（`/#pipeline` 直接开报告台视图） |
 | GET/POST | `/login` `/logout` | 登录页 / 退出 |
 | GET | `/api/config` | 环境信息：源端、目标清单、阶段名 |
-| GET | `/api/packages` | 包列表（`?refresh=1` 强制重拉，`?kw=` 过滤） |
+| GET | `/api/packages` | 包列表：`?kw=` 过滤、`?sort=time|size`、`?offset=&limit=`（默认 300、上限 500）、`?refresh=1` 强制重拉；返回 `items[].mtime` 并支持 `If-None-Match` → 304 |
 | POST | `/api/deploy` | 发起部署 `{name, dry_run, target, client}`；`client` 是幂等键，重复点击复用同一任务 |
 | GET | `/api/deploy/status` | 当前锁 `busy[]` + 正在跑的部署 `deploy{task_id,title,running_sec}` |
 | POST | `/api/deploy/force` | 强制结束部署/测试指令 |
@@ -416,6 +417,7 @@ python3 pipeline_runner.py --stage all \
 | POST | `/api/exec` | 终端执行 `{command, cwd, target}` |
 | POST | `/api/task/<tid>/confirm` `/api/task/<tid>/stop` | 确认计划 / 停止任务 |
 | GET | `/api/browse` | 目录列举 `?target=B&path=...`（最多 2000 条，超了带 `truncated`） |
+| GET | `/api/search` | 目录递归搜索 `?target=B&path=...&kw=xx&depth=3&limit=200`（只读、限 `ai_parent` 之下，15 秒超时） |
 | GET | `/api/quick/probe` | 模板指令第四参数探测（`./Ai/det/Yy` 下第一个名字） |
 | GET | `/api/pipeline/config` | 机器清单、默认值、依赖、`busy`（正在跑的报告任务） |
 | GET | `/api/pipeline/env` | 探测候选解释器与依赖版本（60 秒缓存） |
@@ -470,13 +472,20 @@ python3 pipeline_runner.py --stage all \
 | 位置 | 优化 | 收益 |
 | --- | --- | --- |
 | 后端配置 | `_load_cfg()` / `_targets()` 按文件 mtime 缓存 | 每次 API 不再重复解析 YAML |
+| 包列表 | 60s 进程内缓存 + 后台预热线程（启动拉一次、每 60s 刷新） | 首屏直接命中内存，不再等源端 LIST |
+| 包列表 | 服务端分页（默认 100/批，上限 500）+ `ETag`/304 | 数千条也只传一页；重复请求零传输 |
+| 包列表 | `walk_files_meta` 一次列举带 mtime（S3 用 LastModified、SFTP 用 listdir_attr） | 不再逐文件 HEAD/stat，SFTP 少 N 次往返 |
 | 后端任务 | 结束任务按 TTL/数量回收，SSE 事件上限 2 万 | 长时间运行不会把内存吃满 |
 | 后端目录 | `/api/browse` 单次最多 2000 条 + `truncated` 标记 | 超大目录不再一次吐几百 KB JSON |
 | 后端日志 | 传输用 `listdir_attr` 一次往返拿 size | 目录列举少 2 次 stat/文件 |
 | 前端日志（控制台） | 队列 + `requestAnimationFrame` 合帧写入，DOM 上限 3000 行 | 高频日志不卡输入 |
+| 部署进度 | 后端按「≥150ms 或 ≥1%」节流，前端按帧合并写 DOM；进度条改 `transform` 合成动画 | 大包部署时浏览器 CPU 明显下降，进度仍连续 |
+| 锁 UI | 每秒只更新倒计时文字，按钮可用性只在锁集合变化时重算 | 部署期间不再每秒重刷一批按钮属性 |
+| SSE 增量 | `Task` 按 `_base_seq` 切片，O(新增) 而非每次全量扫描 | 日志量大时推送不再退化成 O(N²) |
 | 前端日志（报告台） | 30ms 批量 append + 每批只改一次计数/滚动 | 统计脚本几千行输出不再逐条重排 |
-| 前端持久化 | 400ms 合并写 `sessionStorage`，每块 1200 行 / 700KB | 切页不丢日志，也不撑爆配额 |
+| 前端持久化 | 2 秒 + 脏标记合并写 `sessionStorage`（切页/隐藏时强制落盘），每块 1200 行 / 700KB | 切页不丢日志，部署期间也不持续序列化大数组 |
 | 前端目录 | 会话内缓存 `items`，只有切目录才重新拉 | 切服务器不重复 SSH |
+| 前端包列表 | 首屏 100 条 + 滚到底自动加载下一批；相对时间每分钟只更新文字 | 数千条也不卡主线程 |
 | 页面切换 | 报告台用 iframe 常驻，只切 `display` | 切换零重载，事件流不断 |
 
 还可继续做（见规划）：SSE 日志批量下发、报告产物分块下载、终端输出虚拟滚动。

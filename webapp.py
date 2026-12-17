@@ -17,6 +17,10 @@ cwd 跨命令保留，多台服务器可以同时在各自终端里跑命令。
     * 监听非本机地址时，若没配 web.access_token 会自动生成临时 token，
       URL 形如 http://192.168.13.15:8770/?token=xxxxx，浏览器会记住 cookie。
     * 部署复用 deploy_ai.py 的全部逻辑（备份、校验、回滚都在）。
+执行：
+    cd /home/nvidia/Documents/testing_console_algorithm
+    *./stop.sh
+    *nohup ./start_bg.sh > /dev/null 2>&1 &
 """
 
 import argparse
@@ -137,6 +141,7 @@ class Task:
         self._cond = threading.Condition(self.lock)   # SSE 推送：有事件立刻唤醒
         self._events: List[dict] = []
         self._seq = 0
+        self._base_seq = 1          # _events[0] 的 seq（seq 从 1 开始）；裁剪后同步更新
         self._gate = threading.Event()
         self._answer: Optional[bool] = None
         self.lease: Optional[deploy_lock.Lease] = None   # 持有的部署锁
@@ -149,6 +154,7 @@ class Task:
             # 防止长时间任务把内存吃满
             if len(self._events) > 20000:
                 del self._events[:5000]
+                self._base_seq = self._events[0]["seq"]
             self._cond.notify_all()
         # 有实际输出才算“任务有进展”，卡死判定看的是这个时间
         if self.lease is not None:
@@ -161,9 +167,24 @@ class Task:
                     prog = None
             self.lease.touch(phase=phase, progress=prog)
 
+    def _slice_from(self, seq: int) -> List[dict]:
+        """返回 seq 之后的事件（内部用，调用方需已持有 self.lock）。
+
+        seq 单调连续、_events 只追加，所以按 _base_seq 偏移直接切片即可，
+        复杂度 O(新增条数)；原来是每次全量扫描，日志多时会退化成 O(N²)。
+        """
+        if not self._events:
+            return []
+        start = seq + 1 - self._base_seq
+        if start <= 0:
+            return self._events[:]          # 请求点已被裁剪，退化为从头回放
+        if start >= len(self._events):
+            return []
+        return self._events[start:]
+
     def since(self, seq: int) -> List[dict]:
         with self.lock:
-            return [e for e in self._events if e["seq"] > seq]
+            return self._slice_from(seq)
 
     def wait_since(self, seq: int, timeout: float = 15.0) -> List[dict]:
         """阻塞等到有新事件（或超时），返回 seq 之后的所有事件。
@@ -171,11 +192,11 @@ class Task:
         比「每 0.2s 轮询一次」快得多：输出一到就推给浏览器。
         """
         with self._cond:
-            evs = [e for e in self._events if e["seq"] > seq]
+            evs = self._slice_from(seq)
             if evs or self.done:
                 return evs
             self._cond.wait(timeout)
-            return [e for e in self._events if e["seq"] > seq]
+            return self._slice_from(seq)
 
     def last_seq(self) -> int:
         with self.lock:
@@ -534,6 +555,63 @@ def _script(command: str, cwd: str) -> str:
     )
 
 
+# 测试程序日志里的输出图像路径，例如：输出图像路径: ./xxxout3.13.62.15
+_OUT_DIR_RE = re.compile(
+    r"输出图像路径(?:\s*(?:[:：=]|为|是))*\s*([^\r\n]+)")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _extract_output_dir(text: str) -> str:
+    """从命令输出日志中提取「输出图像路径」后面的路径（取最后一条）。"""
+    clean = _ANSI_RE.sub("", str(text or ""))
+    found = ""
+    for m in _OUT_DIR_RE.finditer(clean):
+        rest = m.group(1).strip()
+        if not rest:
+            continue
+        if rest[0] in ("'", '"'):
+            q = rest[0]
+            end = rest.find(q, 1)
+            raw = rest[1:end] if end > 1 else rest[1:]
+        else:
+            mm = re.match(r"[^\s，,;；。]+", rest)
+            raw = mm.group(0) if mm else ""
+        raw = raw.strip().strip("'\"")
+        if raw:
+            found = raw
+    return found
+
+
+def _abs_output_dir(raw: str, cwd: str) -> str:
+    """把日志里的相对/绝对输出路径解析成目标机上的绝对路径。"""
+    p = str(raw or "").strip().strip("'\"")
+    if not p:
+        return ""
+    if not p.startswith("/"):
+        p = posixpath.join(cwd or "/", p)
+    p = posixpath.normpath(p)
+    return p if p.startswith("/") else ""
+
+
+def _terminal_data_dir_event(term: "Terminal", out_dir: str) -> dict:
+    """终端命令完成后的数据目录事件，结构与部署结果的 targets 一致。"""
+    tgt = _target(term.name)
+    return {
+        "package": posixpath.basename(out_dir) or out_dir,
+        "dropped": [],
+        "targets": [{
+            "name": tgt.name,
+            "label": tgt.label(),
+            "note": tgt.note,
+            "host": tgt.conn.get("host"),
+            "ai_parent": tgt.ai_parent,
+            "landing": tgt.landing,
+            "data_dir": out_dir,
+            "out_dir": posixpath.join(out_dir, "数据结果统计", "analysis_output"),
+        }],
+    }
+
+
 def run_command(task: Task, command: str, cwd: str, target: str = "") -> None:
     rc = -1
     term: Optional[Terminal] = None
@@ -552,6 +630,22 @@ def run_command(task: Task, command: str, cwd: str, target: str = "") -> None:
             inc = codecs.getincrementaldecoder("utf-8")("replace")
             buf = ""
             seen: Dict[str, Any] = {"cwd": "", "rc": None}
+            out_parts: List[str] = []
+            out_chars = 0
+
+            def emit_out(text: str) -> None:
+                """发出去的同时留存一份日志，命令完成后提取输出图像路径。"""
+                nonlocal out_chars
+                if not text:
+                    return
+                task.emit("out", text=text)
+                out_parts.append(text)
+                out_chars += len(text)
+                if out_chars > 2_000_000:       # 只保留尾部，够找最后一条路径
+                    joined = "".join(out_parts)[-1_000_000:]
+                    out_parts.clear()
+                    out_parts.append(joined)
+                    out_chars = len(joined)
 
             def feed(text: str, eof: bool = False) -> None:
                 nonlocal buf
@@ -571,12 +665,12 @@ def run_command(task: Task, command: str, cwd: str, target: str = "") -> None:
                             seen["rc"] = int(rc_s)
                 if eof:
                     if buf:
-                        task.emit("out", text=buf)
+                        emit_out(buf)
                         buf = ""
                 elif len(buf) > 128:
                     # 留一小截，避免把标记的前半段先发给浏览器
                     cut = len(buf) - 128
-                    task.emit("out", text=buf[:cut])
+                    emit_out(buf[:cut])
                     buf = buf[cut:]
 
             chan = None
@@ -636,6 +730,20 @@ def run_command(task: Task, command: str, cwd: str, target: str = "") -> None:
             except Exception:
                 pass
 
+            # 服务器命令正常完成后，把日志里的输出图像路径作为数据目录发给前端
+            if not task.stop_flag and rc == 0:
+                raw_out = _extract_output_dir("".join(out_parts))
+                if raw_out:
+                    base_cwd = str(seen["cwd"] or want)
+                    abs_out = _abs_output_dir(raw_out, base_cwd)
+                    if abs_out:
+                        try:
+                            task.emit("data_dir",
+                                      **_terminal_data_dir_event(term, abs_out))
+                        except Exception as e:
+                            task.emit("log", level="WARNING",
+                                      msg=f"解析数据目录失败: {e}")
+
             new_cwd = str(seen["cwd"] or "")
             if new_cwd:
                 try:
@@ -682,15 +790,15 @@ def _source_brief(src_conn: dict, src_dir: str) -> dict:
 # ============================================================
 # 服务器A 包列表（带短缓存，避免每次刷新都跑一遍列表）
 # ============================================================
-_PKG_CACHE: Dict[str, Any] = {"at": 0.0, "items": []}
-_PKG_TTL = 15.0
+_PKG_CACHE: Dict[str, Any] = {"at": 0.0, "items": [], "stale": False}
+_PKG_TTL = 60.0            # 列表缓存时长：后台每 60s 预热一次，命中时直接回内存
+_PKG_LOCK = threading.Lock()          # 保护 _PKG_CACHE / _PKG_WARMER 状态
+_PKG_FETCH_LOCK = threading.Lock()    # 同一时刻只允许一次源端列目录
+_PKG_WARMER: Dict[str, Any] = {"started": False, "refreshing": False}
 
 
-def list_packages(force: bool = False) -> List[dict]:
-    now = time.time()
-    if not force and _PKG_CACHE["items"] and now - _PKG_CACHE["at"] < _PKG_TTL:
-        return _PKG_CACHE["items"]
-
+def _fetch_packages() -> List[dict]:
+    """真去源端列一次，返回带 mtime 的包列表（不走缓存）。"""
     cfg = _load_cfg()
     src_conn, C, _tgs = core.resolve_endpoints(cfg)
     match_cfg = cfg.get("match") or {}
@@ -710,22 +818,110 @@ def list_packages(force: bool = False) -> List[dict]:
 
     tr.connect()
     try:
-        files = tr.walk_files(C, depth)
+        # 带时间的列举：S3/SFTP/local 都是一次往返就能拿到 mtime，别额外 HEAD/stat
+        files = tr.walk_files_meta(C, depth)
     finally:
         tr.close()
 
     items = []
-    for rel, ap, size in files:
+    for rel, ap, size, mt in files:
         items.append({
             "name": posixpath.basename(rel),
             "rel": rel,
             "path": ap,
             "size": size,
+            "mtime": float(mt or 0.0),      # 源端最后修改时间（epoch 秒）；FTP 无 MLSD 时为 0
             "is_tar": core.is_tar_name(rel),
         })
-    items.sort(key=lambda x: (-x["size"], x["name"]))
-    _PKG_CACHE.update(at=now, items=items)
     return items
+
+
+def _pkg_snapshot():
+    with _PKG_LOCK:
+        return (list(_PKG_CACHE["items"]), float(_PKG_CACHE["at"] or 0.0),
+                bool(_PKG_CACHE["stale"]))
+
+
+def _pkg_fetch_store() -> List[dict]:
+    """真正拉一次并写缓存；失败时保留旧缓存。"""
+    now = time.time()
+    try:
+        items = _fetch_packages()
+    except core.DeployError:
+        with _PKG_LOCK:
+            if _PKG_CACHE["items"]:    # 源端抖动：先给旧数据，别把列表清空
+                _PKG_CACHE["stale"] = True
+                return list(_PKG_CACHE["items"])
+        raise
+    with _PKG_LOCK:
+        _PKG_CACHE.update(at=now, items=items, stale=False)
+    return items
+
+
+def _pkg_refresh_bg() -> None:
+    """后台刷新一次包列表；已在刷新则直接返回，避免并发拖慢源端。"""
+    with _PKG_LOCK:
+        if _PKG_WARMER.get("refreshing"):
+            return
+        _PKG_WARMER["refreshing"] = True
+
+    def work() -> None:
+        try:
+            _pkg_fetch_store()
+        except Exception as e:
+            log.debug("包列表后台刷新失败（忽略）: %s", e)
+        finally:
+            with _PKG_LOCK:
+                _PKG_WARMER["refreshing"] = False
+
+    threading.Thread(target=work, name="pkg-refresh", daemon=True).start()
+
+
+def list_packages(force: bool = False) -> List[dict]:
+    """取包列表：缓存新鲜直接返回；缓存过期但可用时先回旧数据并后台刷新。
+
+    只有首次（无缓存）或用户主动刷新（force=True）才同步等待源端，且同一时刻
+    只允许一次列目录，避免远程抖动时搜索请求一直卡在“加载中”。
+    """
+    now = time.time()
+    items, at, _stale = _pkg_snapshot()
+    if items and not force:
+        if now - at < _PKG_TTL:
+            return items
+        _pkg_refresh_bg()
+        return items
+    with _PKG_FETCH_LOCK:
+        # 等锁期间别的线程可能已经刷新完成
+        items, at, _stale = _pkg_snapshot()
+        if items and (not force or at > now):
+            return items
+        return _pkg_fetch_store()
+
+
+def _pkg_warm_once() -> None:
+    try:
+        list_packages(force=True)
+    except Exception as e:      # 预热失败不影响请求路径
+        log.debug("包列表预热失败（忽略）: %s", e)
+
+
+def _pkg_warm_loop() -> None:
+    while True:
+        time.sleep(_PKG_TTL)
+        try:
+            if time.time() - float(_PKG_CACHE["at"] or 0) >= _PKG_TTL:
+                _pkg_warm_once()
+        except Exception:
+            pass
+
+
+def start_pkg_warmer() -> None:
+    """启动时拉一次 + 之后每 TTL 刷新一次，让首屏永远命中内存。"""
+    if _PKG_WARMER["started"]:
+        return
+    _PKG_WARMER["started"] = True
+    threading.Thread(target=_pkg_warm_once, name="pkg-warm-first", daemon=True).start()
+    threading.Thread(target=_pkg_warm_loop, name="pkg-warm", daemon=True).start()
 
 
 # ============================================================
@@ -1586,15 +1782,58 @@ def api_config():
 
 @app.get("/api/packages")
 def api_packages():
+    """候选包列表：支持关键字过滤、分页、两种排序，并对重复请求返回 304。
+
+    参数：kw / offset(默认0) / limit(默认300, 上限500) / sort=time|size / refresh=1
+    旧调用（不带 offset/limit）行为不变：等价于 offset=0&limit=300。
+    """
     force = request.args.get("refresh") == "1"
     kw = (request.args.get("kw") or "").strip().lower()
+    sort = (request.args.get("sort") or "time").strip().lower()
+    if sort not in ("time", "size"):
+        sort = "time"
+    if kw:      # 搜索时固定按最近更新时间倒序（由近到远）
+        sort = "time"
+    try:
+        offset = max(0, int(request.args.get("offset") or 0))
+        limit = int(request.args.get("limit") or 300)
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="offset / limit 必须是数字"), 400
+    limit = max(1, min(500, limit))
+
     try:
         items = list_packages(force=force)
     except core.DeployError as e:
         return jsonify(ok=False, error=str(e), code=e.code), 200
+
     if kw:
-        items = [i for i in items if kw in i["name"].lower() or kw in i["rel"].lower()]
-    return jsonify(ok=True, items=items[:300], total=len(items))
+        # 搜索只返回可部署的压缩包（tar），.pt/.engine 之类不过滤掉
+        items = [i for i in items
+                 if i.get("is_tar")
+                 and (kw in i["name"].lower() or kw in i["rel"].lower())]
+    if sort == "size":
+        items = sorted(items, key=lambda x: (-int(x.get("size") or 0), x["name"]))
+    else:   # 默认按最后修改时间倒序，时间缺失的排最后
+        items = sorted(items, key=lambda x: (-float(x.get("mtime") or 0.0), x["rel"].lower()))
+
+    total = len(items)
+    page = items[offset:offset + limit]
+
+    digest = hashlib.sha1(json.dumps(
+        [kw, sort, offset, limit, total,
+         [[i["rel"], i.get("size"), round(float(i.get("mtime") or 0.0), 3)] for i in page]],
+        ensure_ascii=False).encode("utf-8")).hexdigest()
+    etag = f'"{digest}"'
+    inm = request.headers.get("If-None-Match") or ""
+    if etag in inm or "*" in inm:
+        return Response(status=304)
+
+    resp = jsonify(ok=True, items=page, total=total, offset=offset, limit=limit,
+                   sort=sort, stale=bool(_PKG_CACHE["stale"]),
+                   cached_at=_PKG_CACHE["at"])
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+    return resp
 
 
 def _deploy_resources(target: str) -> List[str]:
@@ -1884,6 +2123,110 @@ def api_browse():
     return jsonify(ok=True, path=want, base=term.base, cwd=term.cwd,
                    target=term.name, items=entries, total=total,
                    truncated=total > BROWSE_MAX)
+
+
+SEARCH_MAX_DEPTH = 6
+SEARCH_MAX_LIMIT = 500
+SEARCH_TIMEOUT = 15.0
+
+
+def _search_kw(raw: str) -> str:
+    """搜索关键字清洗：只做字面包含匹配，去掉通配符与控制字符。"""
+    kw = "".join(ch for ch in str(raw or "") if ch.isprintable()).strip()
+    for ch in ("*", "?", "[", "]", "\\", "\t", "\n"):
+        kw = kw.replace(ch, "")
+    return kw[:64]
+
+
+def _parse_search_output(text: str, root: str, limit: int):
+    """解析 `find -printf '%y\\t%s\\t%p\\n'` 的输出 → (items, truncated)。"""
+    base = root.rstrip("/") + "/"
+    items: List[dict] = []
+    for line in text.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        kind, size_s, path = parts
+        if path == root or not path.startswith(base):
+            continue
+        rel = path[len(base):]
+        if not rel:
+            continue
+        try:
+            size = int(size_s)
+        except ValueError:
+            size = 0
+        items.append({"rel": rel, "name": posixpath.basename(rel),
+                      "dir": kind == "d", "size": size})
+    truncated = len(items) > limit
+    if truncated:
+        items = items[:limit]
+    items.sort(key=lambda x: (not x["dir"], x["rel"].lower()))
+    return items, truncated
+
+
+@app.get("/api/search")
+def api_search():
+    """在目标机上递归查找文件名（只读，限 ai_parent 之下）。
+
+    参数：target / path / kw / depth(1-6) / limit(1-500)
+    返回：{ok, path, kw, depth, items:[{rel,name,dir,size}], total, truncated, timeout, took_ms}
+    """
+    kw = _search_kw(request.args.get("kw"))
+    if not kw:
+        return jsonify(ok=False, error="搜索关键字不能为空"), 400
+    try:
+        depth = int(request.args.get("depth") or 3)
+        limit = int(request.args.get("limit") or 200)
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="depth / limit 必须是数字"), 400
+    depth = max(1, min(SEARCH_MAX_DEPTH, depth))
+    limit = max(1, min(SEARCH_MAX_LIMIT, limit))
+
+    try:
+        term = get_terminal((request.args.get("target") or "").strip())
+        root = term.limited(request.args.get("path") or term.cwd)
+    except core.DeployError as e:
+        return jsonify(ok=False, error=str(e)), 400
+
+    # 只读命令；-P 不跟随符号链接；head 多取一条用于判定截断
+    cmd = (f"find -P {shlex.quote(root)} -maxdepth {depth} -iname {shlex.quote('*' + kw + '*')} "
+           f"-printf '%y\\t%s\\t%p\\n' 2>/dev/null | head -n {limit + 1}")
+    started = time.time()
+    deadline = started + SEARCH_TIMEOUT
+    timeout = False
+    buf = b""
+    chan = None
+    try:
+        chan = term.transport().open_exec(cmd)
+        chan.settimeout(0.5)
+        while True:
+            try:
+                data = chan.recv(65536)
+            except socket.timeout:
+                if time.time() > deadline:
+                    timeout = True
+                    break
+                continue
+            except EOFError:
+                break
+            if not data:
+                break
+            buf += data
+    except Exception as e:
+        term.reset()
+        return jsonify(ok=False, error=f"搜索失败：{e}")
+    finally:
+        if chan is not None:
+            try:
+                chan.close()
+            except Exception:
+                pass
+
+    items, truncated = _parse_search_output(buf.decode("utf-8", "replace"), root, limit)
+    return jsonify(ok=True, path=root, kw=kw, depth=depth, items=items,
+                   total=len(items), truncated=truncated, timeout=timeout,
+                   took_ms=int((time.time() - started) * 1000))
 
 
 def _probe_candidates(term, cwd: str, rel: str) -> List[str]:
@@ -2595,6 +2938,7 @@ def main(argv: Optional[List[str]] = None) -> int:
               "建议加 --self-signed 或走反向代理/隧道启用 HTTPS")
     print("  终端会在服务器B 上执行任意命令；公网暴露请用强密码")
     print("=" * 62)
+    start_pkg_warmer()      # 后台预热包列表，首屏直接命中内存
     app.run(host=host, port=port, threaded=True, debug=args.debug, use_reloader=False,
             ssl_context=(cert, key) if use_tls else None)
     return 0

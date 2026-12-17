@@ -61,6 +61,15 @@
       <input id="pkgSearch" type="search" placeholder="按名字筛选，回车刷新" aria-label="按名字筛选包">
       <button type="button" id="btnPkgRefresh" class="ghost" title="从服务器A 重新拉取">↻</button>
     </div>
+    <!-- 排序：默认最近更新在前，可切按大小（记住选择） -->
+    <div class="pkg-sortbar">
+      <span class="hint">排序</span>
+      <button type="button" id="btnSortTime" class="ghost small copy-mode" aria-pressed="true"
+              title="按源端最后修改时间倒序（最新在前）">最近更新</button>
+      <button type="button" id="btnSortSize" class="ghost small" aria-pressed="false"
+              title="按包体积倒序">按大小</button>
+      <span class="hint" id="pkgLoadState" aria-live="polite"></span>
+    </div>
     <ul id="pkgList" class="pkg-list" role="listbox" aria-label="候选包列表" tabindex="0"></ul>
     <div class="pkg-actions">
       <button type="button" id="btnDry" class="ghost">预演 (dry-run)</button>
@@ -138,6 +147,16 @@
               title="复制模式：开启后按住 Ctrl 点文件夹复制名称">📋</button>
       <button type="button" id="btnBrowse" class="ghost small" title="刷新目录">↻</button>
     </div>
+  </div>
+
+  <!-- 目录搜索：默认只过滤本层，开「深度搜索」后在目标机上递归 find -->
+  <div class="term-search">
+    <input id="dirSearch" type="search" autocomplete="off" spellcheck="false"
+           placeholder="搜索当前文件夹（Esc 清空）" aria-label="搜索当前文件夹">
+    <button type="button" id="btnDirDeep" class="ghost small copy-mode" aria-pressed="false"
+            title="深度搜索：在目标机上递归查找子目录（较慢）">深度搜索</button>
+    <button type="button" id="btnDirClear" class="ghost small" title="清空搜索">✕</button>
+    <span class="hint" id="dirSearchInfo" aria-live="polite"></span>
   </div>
 
   <div id="dirList" class="dir-list" hidden></div>

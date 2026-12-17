@@ -21,6 +21,7 @@ deploy_ai.py —— 从源服务器拉取产物，分发到一个或多个目标
 """
 
 import argparse
+import datetime
 import difflib
 import email.utils
 import fnmatch
@@ -241,6 +242,21 @@ class Transport:
                         out.append((rp, ap, -1))
         return out
 
+    def walk_files_meta(self, root: str, depth: int = 1) -> List[Tuple[str, str, int, float]]:
+        """带修改时间的递归列举：[(相对路径, 绝对路径, 字节数, mtime)]。
+
+        默认实现逐个 mtime()，对 S3/SFTP 偏慢；这几类都覆写成
+        「一次列举就带时间」，不额外发请求。
+        """
+        out: List[Tuple[str, str, int, float]] = []
+        for rel, ap, size in self.walk_files(root, depth):
+            try:
+                mt = float(self.mtime(ap))
+            except Exception:
+                mt = 0.0
+            out.append((rel, ap, size, mt))
+        return out
+
     def makedirs(self, p: str) -> None:
         raise NotImplementedError
 
@@ -377,6 +393,29 @@ class SFTPTransport(Transport):
             raise DeployError(f"目录无读权限: {p}", EXIT_PERM, str(e))
         except IOError as e:
             raise DeployError(f"目录不可访问: {p}", EXIT_CONNECT, str(e))
+
+    def walk_files_meta(self, root: str, depth: int = 1) -> List[Tuple[str, str, int, float]]:
+        """listdir_attr 一次往返就带 size/mtime，避免逐文件 stat（原来每个文件 2 次往返）。"""
+        out: List[Tuple[str, str, int, float]] = []
+        queue: List[Tuple[str, str, int]] = [(root, "", 0)]
+        while queue:
+            cur, rel, lvl = queue.pop(0)
+            try:
+                attrs = self._sftp.listdir_attr(cur)
+            except PermissionError as e:
+                raise DeployError(f"目录无读权限: {cur}", EXIT_PERM, str(e))
+            except IOError as e:
+                raise DeployError(f"目录不可访问: {cur}", EXIT_CONNECT, str(e))
+            for a in attrs:
+                is_dir = stat.S_ISDIR(a.st_mode or 0)
+                ap = posixpath.join(cur, a.filename)
+                rp = posixpath.join(rel, a.filename) if rel else a.filename
+                if is_dir:
+                    if lvl < depth:
+                        queue.append((ap, rp, lvl + 1))
+                else:
+                    out.append((rp, ap, int(a.st_size or 0), float(a.st_mtime or 0)))
+        return out
 
     def keepalive(self, seconds: int = 30) -> None:
         """长连接心跳，避免终端空闲几分钟后再敲命令要重连。"""
@@ -655,6 +694,25 @@ class FTPTransport(Transport):
             out.append((name, is_dir, sz))
         return out
 
+    def _mlsd_meta(self, p: str) -> Optional[List[Tuple[str, bool, int, float]]]:
+        """同 _mlsd，但额外解析 modify 时间；服务器不支持 MLSD 时返回 None。"""
+        try:
+            entries = list(self._f().mlsd(self._norm(p)))
+        except Exception:
+            return None
+        out: List[Tuple[str, bool, int, float]] = []
+        for name, facts in entries:
+            if name in (".", ".."):
+                continue
+            kind = facts.get("type", "").lower()
+            is_dir = kind in ("dir", "cdir", "pdir")
+            try:
+                sz = int(facts.get("size", -1))
+            except (TypeError, ValueError):
+                sz = -1
+            out.append((name, is_dir, sz, _epoch_from_mlsd(facts.get("modify", ""))))
+        return out
+
     def _list_fallback(self, p: str) -> List[Tuple[str, bool, int]]:
         """MLSD 不可用时用 LIST 解析（UNIX 风格）。"""
         lines: List[str] = []
@@ -707,6 +765,25 @@ class FTPTransport(Transport):
                         queue.append((ap, rp, lvl + 1))
                 else:
                     out.append((rp, ap, sz))
+        return out
+
+    def walk_files_meta(self, root: str, depth: int = 1) -> List[Tuple[str, str, int, float]]:
+        """MLSD 的 facts 里带 modify 时间；服务器不支持 MLSD 时回退（时间为 0）。"""
+        out: List[Tuple[str, str, int, float]] = []
+        queue: List[Tuple[str, str, int]] = [(self._norm(root), "", 0)]
+        while queue:
+            cur, rel, lvl = queue.pop(0)
+            entries = self._mlsd_meta(cur)
+            if entries is None:
+                return super().walk_files_meta(root, depth)
+            for name, is_dir, sz, mt in entries:
+                ap = posixpath.join(cur, name)
+                rp = posixpath.join(rel, name) if rel else name
+                if is_dir:
+                    if lvl < depth:
+                        queue.append((ap, rp, lvl + 1))
+                else:
+                    out.append((rp, ap, sz, mt))
         return out
 
     def makedirs(self, p: str) -> None:
@@ -778,6 +855,33 @@ def _s3_quote(s: str) -> str:
 def _local_tag(tag: str) -> str:
     """去掉 XML 命名空间，只留标签名（S3 有的实现带 xmlns，有的不带）。"""
     return str(tag).rsplit("}", 1)[-1]
+
+
+def _epoch_from_iso(raw: str) -> float:
+    """S3 ListObjectsV2 的 LastModified（ISO8601，可能带 Z）→ epoch 秒。"""
+    s = str(raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        return email.utils.parsedate_to_datetime(s).timestamp()
+    except Exception:
+        pass
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _epoch_from_mlsd(raw: str) -> float:
+    """FTP MLSD 的 modify 事实（UTC：YYYYMMDDHHMMSS[.sss]）→ epoch 秒。"""
+    s = str(raw or "").strip()
+    if len(s) < 14:
+        return 0.0
+    try:
+        dt = datetime.strptime(s[:14], "%Y%m%d%H%M%S")
+        return dt.replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
 
 
 class S3Transport(Transport):
@@ -1111,6 +1215,21 @@ class S3Transport(Transport):
             out.append((rel, key, size))
         return out
 
+    def walk_files_meta(self, root: str, depth: int = 1) -> List[Tuple[str, str, int, float]]:
+        """复用一次递归 LIST：LastModified 已经在响应里，不用再 HEAD 每个对象。"""
+        base = self._key(root)
+        prefix = base + "/" if base else ""
+        files, _dirs = self._list(prefix)
+        out: List[Tuple[str, str, int, float]] = []
+        for key, size, lm in files:
+            rel = key[len(prefix):] if prefix else key
+            if not rel or rel.endswith("/"):
+                continue
+            if rel.count("/") > max(0, int(depth)):
+                continue
+            out.append((rel, key, size, _epoch_from_iso(lm)))
+        return out
+
     def makedirs(self, p: str) -> None:
         raise DeployError("S3 传输层不支持创建目录（源仓库只读）", EXIT_CONFIG)
 
@@ -1239,6 +1358,35 @@ class LocalTransport(Transport):
             return out
         except PermissionError as e:
             raise DeployError(f"目录无读权限: {p}", EXIT_PERM, str(e))
+
+    def walk_files_meta(self, root: str, depth: int = 1) -> List[Tuple[str, str, int, float]]:
+        """scandir 的 DirEntry 自带 stat，一次遍历就拿到 size 与 mtime。"""
+        out: List[Tuple[str, str, int, float]] = []
+        queue: List[Tuple[str, str, int]] = [(root, "", 0)]
+        while queue:
+            cur, rel, lvl = queue.pop(0)
+            real = self._p(cur)
+            if not os.path.isdir(real):
+                raise DeployError(f"目录不存在: {cur}", EXIT_NOMATCH)
+            try:
+                with os.scandir(real) as it:
+                    entries = list(it)
+            except PermissionError as e:
+                raise DeployError(f"目录无读权限: {cur}", EXIT_PERM, str(e))
+            for e in entries:
+                is_dir = e.is_dir(follow_symlinks=False)
+                ap = posixpath.join(cur, e.name)
+                rp = posixpath.join(rel, e.name) if rel else e.name
+                if is_dir:
+                    if lvl < depth:
+                        queue.append((ap, rp, lvl + 1))
+                else:
+                    try:
+                        st = e.stat()
+                        out.append((rp, ap, int(st.st_size), float(st.st_mtime)))
+                    except OSError:
+                        out.append((rp, ap, -1, 0.0))
+        return out
 
     def makedirs(self, p: str) -> None:
         try:
@@ -1697,12 +1845,29 @@ class Deployer:
                 pass
 
     def _progress_cb(self, label: str) -> ProgressCB:
+        """把传输层回调转成界面事件（仅 Web 用；CLI 走 _progress，行为不变）。
+
+        SFTP 每 32KB 回调一次，一个百 MB 包会产生上万个回调，
+        直接转发会把浏览器打爆。这里按「距上次 ≥150ms 或百分比前进 ≥1%」
+        节流，100% 一定上报；界面仍是连续增长，只是事件量降一个数量级。
+        """
+        state = {"ts": 0.0, "pct": -1}
+
         def cb(done: int, total: int) -> None:
-            if self.progress_hook is not None:
-                try:
-                    self.progress_hook(label, done, total)
-                except Exception:
-                    pass
+            if self.progress_hook is None:
+                return
+            if total and total > 0:
+                pct = int(done * 100 / total)
+                now = time.monotonic()
+                if pct < 100 and now - state["ts"] < 0.15 and pct - state["pct"] < 1:
+                    return
+                state["ts"] = now
+                state["pct"] = pct
+            try:
+                self.progress_hook(label, done, total)
+            except Exception:
+                pass
+
         return cb
 
     # ---------- 构建 ----------

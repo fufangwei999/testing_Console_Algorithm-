@@ -273,7 +273,7 @@ input[type="search"]:focus, input[type="text"]:focus, input[type="password"]:foc
 
 .pkg-item {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 2px 8px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--line-soft);
@@ -349,9 +349,13 @@ input[type="search"]:focus, input[type="text"]:focus, input[type="password"]:foc
   overflow: hidden;
 }
 .bar-fill {
-  height: 100%; width: 0%;
+  height: 100%; width: 100%;
   background: linear-gradient(90deg, #2f8fd8, #35b98a);
-  transition: width .25s ease;
+  /* 用合成属性做进度：改 transform 不触发 layout，动画重启也几乎不耗 CPU */
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform .18s ease;
+  will-change: transform;
 }
 .progress-text {
   margin-top: 5px; font-size: 11.5px; color: var(--muted);
@@ -907,4 +911,49 @@ body.embed-view .topbar { display: none !important; }
   padding: 6px 10px;
   font-size: 11.5px;
   opacity: .8;
+}
+
+/* ---------- 终端目录搜索 ---------- */
+.term-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+  min-width: 0;
+}
+.term-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  font: 12px/1.4 var(--mono);
+}
+.term-search input:focus {
+  outline: none;
+  border-color: var(--accent-line);
+}
+.term-search .hint {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+/* ---------- 包列表：排序条与时间列 ---------- */
+.pkg-sortbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+  min-width: 0;
+}
+.pkg-sortbar button { padding: 3px 10px; }
+.pkg-sortbar .hint { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pkg-item .time {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  font-family: var(--mono);
 }
