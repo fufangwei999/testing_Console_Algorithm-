@@ -75,25 +75,35 @@
     </div>
 
     <div class="field">
+      <div class="preset-head">
+        <label class="field-label">常用方案</label>
+        <span class="preset-count" id="presetCount">0/10</span>
+        <button type="button" id="btnPresetNew" class="ghost small">＋ 新建方案</button>
+      </div>
+      <div class="preset-list" id="presetList"></div>
+      <div class="field-hint" id="presetHint">点击方案名称查看品类ID；「使用方案」会覆盖上方 check_error 品类ID，并把高级设置中的品类名设为方案名称（可再修改）</div>
+    </div>
+
+    <div class="field">
       <label class="field-label" for="dataDir">数据目录</label>
       <div class="path-input">
         <input id="dataDir" type="text" spellcheck="false" autocomplete="off"
-               placeholder="/home/nvidia/Documents/ffw/.../bin/TEST_xxx">
+               placeholder="相对路径，例如 yolov8-xxx/bin/TEST_xxx（也可填绝对路径）">
         <button type="button" class="ghost small" data-paste="dataDir" title="粘贴剪贴板内容">粘贴</button>
         <button type="button" class="ghost small" data-clear="dataDir" title="清空">✕</button>
       </div>
-      <div class="field-hint" id="dataDirHint">可从第一页「数据目录」一键复制后粘贴到这里</div>
+      <div class="field-hint" id="dataDirHint">填相对路径时拼在根路径下；可从第一页复制后粘贴到这里</div>
     </div>
 
     <div class="field">
       <label class="field-label" for="outDir">输出目录</label>
       <div class="path-input">
         <input id="outDir" type="text" spellcheck="false" autocomplete="off"
-               placeholder="/home/nvidia/Documents/ffw/.../数据结果统计/analysis_output">
+               placeholder="相对路径，例如 TEST_xxx/数据结果统计/analysis_output（也可填绝对路径）">
         <button type="button" class="ghost small" data-paste="outDir" title="粘贴剪贴板内容">粘贴</button>
         <button type="button" class="ghost small" data-clear="outDir" title="清空">✕</button>
       </div>
-      <div class="field-hint" id="outDirHint">报告与统计数据写到这里，留空则用默认值</div>
+      <div class="field-hint" id="outDirHint">报告与统计数据写到这里，留空则用默认值；填相对路径时拼在根路径下</div>
     </div>
 
     <div class="field">
@@ -109,6 +119,16 @@
     <details class="adv">
       <summary>高级设置</summary>
       <div class="adv-body">
+        <div class="field">
+          <label class="field-label" for="rootDir">根路径</label>
+          <div class="path-input">
+            <input id="rootDir" type="text" spellcheck="false" autocomplete="off"
+                   placeholder="留空 = 当前机器的默认输入目录（config.yaml）">
+            <button type="button" class="ghost small" data-paste="rootDir" title="粘贴剪贴板内容">粘贴</button>
+            <button type="button" class="ghost small" data-clear="rootDir" title="清空">✕</button>
+          </div>
+          <div class="field-hint" id="rootDirHint">仅对「数据目录」「输出目录」生效：这两项填相对路径时拼在根路径下，无需再填绝对路径</div>
+        </div>
         <div class="field-row">
           <div class="field">
             <label class="field-label" for="address">子目录 address</label>
@@ -210,6 +230,30 @@
     </section>
   </div>
 </main>
+
+<div class="preset-modal" id="presetModal" hidden>
+  <div class="preset-dialog" role="dialog" aria-modal="true" aria-labelledby="presetModalTitle">
+    <div class="preset-dialog-head">
+      <b id="presetModalTitle">新建方案</b>
+      <button type="button" class="ghost small" id="btnPresetClose" aria-label="关闭" title="关闭">✕</button>
+    </div>
+    <div class="field">
+      <label class="field-label" for="presetName">方案名称</label>
+      <input id="presetName" type="text" maxlength="40" spellcheck="false" autocomplete="off"
+             placeholder="例如 优质3A">
+    </div>
+    <div class="field">
+      <label class="field-label" for="presetIds">品类ID</label>
+      <textarea id="presetIds" class="mono-input" rows="4" spellcheck="false"
+                placeholder="83,86,109,110,111,112"></textarea>
+      <div class="field-hint" id="presetIdHint">逗号 / 分号 / 空格分隔，例如 83,86,109</div>
+    </div>
+    <div class="preset-dialog-actions">
+      <button type="button" id="btnPresetCancel" class="ghost">取消</button>
+      <button type="button" id="btnPresetSave" class="primary">保存</button>
+    </div>
+  </div>
+</div>
 
 <script src="/static/pipeline.js"></script>
 </body>

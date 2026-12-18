@@ -20,6 +20,20 @@
     pythonHint: $("pythonHint"),
     checkError: $("checkError"),
     idHint: $("idHint"),
+    presetCount: $("presetCount"),
+    btnPresetNew: $("btnPresetNew"),
+    presetList: $("presetList"),
+    presetHint: $("presetHint"),
+    presetModal: $("presetModal"),
+    presetModalTitle: $("presetModalTitle"),
+    presetName: $("presetName"),
+    presetIds: $("presetIds"),
+    presetIdHint: $("presetIdHint"),
+    btnPresetSave: $("btnPresetSave"),
+    btnPresetCancel: $("btnPresetCancel"),
+    btnPresetClose: $("btnPresetClose"),
+    rootDir: $("rootDir"),
+    rootDirHint: $("rootDirHint"),
     dataDir: $("dataDir"),
     dataDirHint: $("dataDirHint"),
     outDir: $("outDir"),
@@ -73,6 +87,11 @@
     idleDataDir: "",
     idleOutDir: "",
     idlePython: "",
+    idleRoot: "",
+    presets: [],
+    presetLimit: 10,
+    expandedPreset: "",
+    editingPresetId: "",
     artifacts: [],
     logLines: 0,
     pathTimers: {},
@@ -174,6 +193,7 @@
       machine: state.machine,
       where: state.where,
       check_error: el.checkError.value,
+      root_dir: el.rootDir.value,
       data_dir: el.dataDir.value,
       out_dir: el.outDir.value,
       address: el.address.value,
@@ -201,11 +221,11 @@
   }
 
   // ---------- check_error ----------
-  function parseIds() {
-    const raw = el.checkError.value || "";
+  function parseIds(rawValue) {
+    const raw = rawValue == null ? (el.checkError.value || "") : String(rawValue);
     const items = raw.split(/[,;\s]+/).filter(Boolean);
     const bad = items.filter((x) => !/^\d+$/.test(x));
-    return { items, bad };
+    return { items, bad, joined: items.join(",") };
   }
 
   function renderIdHint() {
@@ -225,11 +245,314 @@
     return true;
   }
 
+  // ---------- 常用方案（服务端持久化，跨 IP 共享） ----------
+  function renderPresetIdHint() {
+    const { items, bad } = parseIds(el.presetIds.value);
+    if (bad.length) {
+      el.presetIdHint.textContent = `存在非数字内容：${bad.slice(0, 6).join("、")}`;
+      el.presetIdHint.className = "field-hint bad";
+      return false;
+    }
+    if (!items.length) {
+      el.presetIdHint.textContent = "必填：逗号 / 分号 / 空格分隔，例如 83,86,109";
+      el.presetIdHint.className = "field-hint";
+      return false;
+    }
+    el.presetIdHint.textContent = `已解析 ${items.length} 个品类ID`;
+    el.presetIdHint.className = "field-hint ok";
+    return true;
+  }
+
+  function renderPresets() {
+    el.presetCount.textContent = `${state.presets.length}/${state.presetLimit}`;
+    el.btnPresetNew.disabled = state.presets.length >= state.presetLimit;
+    el.btnPresetNew.title = state.presets.length >= state.presetLimit
+      ? `方案数量已达上限（最多 ${state.presetLimit} 个）`
+      : "新建方案";
+    el.presetList.innerHTML = "";
+    if (!state.presets.length) {
+      const empty = document.createElement("p");
+      empty.className = "preset-empty";
+      empty.textContent = "暂无方案，点击「＋ 新建方案」添加";
+      el.presetList.appendChild(empty);
+      return;
+    }
+    const cur = parseIds().joined;
+    state.presets.forEach((p) => {
+      const idsKey = parseIds(p.ids).joined;
+      const expanded = state.expandedPreset === p.id;
+      const active = !!cur && cur === idsKey;
+      const item = document.createElement("div");
+      item.className = "preset-item" + (expanded ? " open" : "") + (active ? " active" : "");
+
+      const row = document.createElement("div");
+      row.className = "preset-row";
+
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "preset-name";
+      toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+      toggle.title = "点击查看品类ID";
+      const caret = document.createElement("span");
+      caret.className = "preset-caret";
+      caret.textContent = "▸";
+      const label = document.createElement("b");
+      label.textContent = p.name;
+      toggle.append(caret, label);
+      if (active) {
+        const badge = document.createElement("span");
+        badge.className = "preset-badge";
+        badge.textContent = "使用中";
+        toggle.appendChild(badge);
+      }
+      toggle.addEventListener("click", () => {
+        state.expandedPreset = expanded ? "" : p.id;
+        renderPresets();
+      });
+
+      const use = document.createElement("button");
+      use.type = "button";
+      use.className = "ghost small preset-use";
+      use.textContent = "使用方案";
+      use.addEventListener("click", () => applyPreset(p));
+
+      row.append(toggle, use);
+      item.appendChild(row);
+
+      if (expanded) {
+        const detail = document.createElement("div");
+        detail.className = "preset-detail";
+        const ids = document.createElement("code");
+        ids.className = "preset-ids";
+        ids.textContent = p.ids;
+
+        const foot = document.createElement("div");
+        foot.className = "preset-detail-foot";
+        const count = document.createElement("span");
+        count.className = "field-hint ok";
+        count.textContent = `共 ${parseIds(p.ids).items.length} 个品类ID`;
+        const actions = document.createElement("div");
+        actions.className = "preset-actions";
+        const edit = document.createElement("button");
+        edit.type = "button";
+        edit.className = "ghost small";
+        edit.textContent = "编辑";
+        edit.addEventListener("click", () => openPresetEditor(p));
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "ghost small danger";
+        del.textContent = "删除";
+        del.addEventListener("click", () => deletePreset(p));
+        actions.append(edit, del);
+
+        foot.append(count, actions);
+        detail.append(ids, foot);
+        item.appendChild(detail);
+      }
+      el.presetList.appendChild(item);
+    });
+  }
+
+  function openPresetEditor(preset) {
+    if (!preset && state.presets.length >= state.presetLimit) {
+      toast(`方案数量已达上限（最多 ${state.presetLimit} 个），请先删除旧方案`, "err");
+      return;
+    }
+    state.editingPresetId = preset ? preset.id : "";
+    el.presetModalTitle.textContent = preset ? "编辑方案" : "新建方案";
+    el.presetName.value = preset ? preset.name : "";
+    if (preset) {
+      el.presetIds.value = preset.ids;
+    } else {
+      const cur = parseIds();
+      el.presetIds.value = cur.items.length && !cur.bad.length ? cur.joined : "";
+    }
+    renderPresetIdHint();
+    el.presetModal.hidden = false;
+    setTimeout(() => el.presetName.focus(), 0);
+  }
+
+  function closePresetEditor() {
+    el.presetModal.hidden = true;
+    state.editingPresetId = "";
+  }
+
+  async function savePreset() {
+    const name = el.presetName.value.trim();
+    if (!name) {
+      toast("请填写方案名称", "err");
+      el.presetName.focus();
+      return;
+    }
+    const { items, bad, joined } = parseIds(el.presetIds.value);
+    if (bad.length) {
+      toast(`品类ID 只能填数字：${bad.slice(0, 4).join("、")}`, "err");
+      return;
+    }
+    if (!items.length) {
+      toast("请至少填写一个品类ID", "err");
+      el.presetIds.focus();
+      return;
+    }
+    const editingId = state.editingPresetId;
+    const old = editingId ? state.presets.find((x) => x.id === editingId) : null;
+    const url = editingId
+      ? `/api/pipeline/presets/${encodeURIComponent(editingId)}`
+      : "/api/pipeline/presets";
+    el.btnPresetSave.disabled = true;
+    try {
+      const data = await api(url, {
+        method: editingId ? "PUT" : "POST",
+        body: JSON.stringify({ name, ids: joined }),
+      });
+      state.presets = data.presets || state.presets;
+      state.presetLimit = data.max || state.presetLimit;
+      const saved = data.preset || state.presets.find((x) => x.id === editingId);
+      if (saved) state.expandedPreset = saved.id;
+      closePresetEditor();
+
+      // 修改后影响：当前 check_error 若正是该方案的旧 ID，则同步为新的 ID；
+      // 品类名若仍是该方案的旧名称（未被手动改过），也同步为新名称
+      let synced = false;
+      if (old && saved) {
+        const cur = parseIds().joined;
+        if (cur && cur === parseIds(old.ids).joined && parseIds(saved.ids).joined !== cur) {
+          el.checkError.value = saved.ids;
+          renderIdHint();
+          flashField(el.checkError);
+          synced = true;
+        }
+        if (el.pinglei.value.trim() === old.name && saved.name && saved.name !== old.name) {
+          el.pinglei.value = saved.name;
+          flashField(el.pinglei);
+          synced = true;
+        }
+        if (synced) saveForm();
+      }
+      renderPresets();
+      if (old) toast(synced ? `方案「${(saved && saved.name) || name}」已更新，当前品类ID 已同步` : "方案已更新", "ok");
+      else toast(`方案「${name}」已保存`, "ok");
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      el.btnPresetSave.disabled = false;
+    }
+  }
+
+  async function deletePreset(p) {
+    let okToGo = true;
+    try {
+      okToGo = window.confirm(`确定删除方案「${p.name}」吗？`);
+    } catch (e) { okToGo = true; }
+    if (!okToGo) return;
+    try {
+      const data = await api(`/api/pipeline/presets/${encodeURIComponent(p.id)}`, {
+        method: "DELETE",
+        body: "{}",
+      });
+      state.presets = data.presets || state.presets.filter((x) => x.id !== p.id);
+      state.presetLimit = data.max || state.presetLimit;
+      if (state.expandedPreset === p.id) state.expandedPreset = "";
+      renderPresets();
+      toast(`方案「${p.name}」已删除`, "ok");
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  async function loadPresets() {
+    try {
+      const data = await api("/api/pipeline/presets");
+      state.presets = data.presets || [];
+      state.presetLimit = data.max || 10;
+    } catch (e) {
+      state.presets = [];
+      toast(`方案加载失败：${e.message}`, "err");
+    }
+    renderPresets();
+  }
+
+  function applyPreset(p) {
+    const { joined } = parseIds(p.ids);
+    el.checkError.value = joined;
+    // 使用方案时，高级设置里的「品类名」默认改为该方案名称（之后仍可手动修改）
+    el.pinglei.value = p.name;
+    renderIdHint();
+    saveForm();
+    flashField(el.checkError);
+    renderPresets();
+    toast(`已使用方案「${p.name}」，品类名已设为「${p.name}」`, "ok");
+  }
+
+  // ---------- 根路径与目录解析 ----------
+  const PATH_HINT_DEFAULT = {
+    dataDir: "填相对路径时拼在根路径下；可从第一页复制后粘贴到这里",
+    outDir: "报告与统计数据写到这里，留空则用默认值；填相对路径时拼在根路径下",
+  };
+
+  function machineRootDir() {
+    const m = state.machines.find((x) => x.tag === state.machine);
+    return (m && (m.root_dir || m.ai_parent)) || "";
+  }
+
+  function effectiveRoot() {
+    const cur = el.rootDir.value.trim();
+    return cur || machineRootDir();
+  }
+
+  function joinRootPath(root, rel) {
+    const r = String(root || "").trim().replace(/\/+$/, "");
+    const p = String(rel || "").trim().replace(/^\/+/, "");
+    if (!r || !p) return "";
+    return `${r}/${p}`;
+  }
+
+  function toRelativePath(abs, root) {
+    const a = String(abs || "").trim();
+    const r = String(root || "").trim().replace(/\/+$/, "");
+    if (!a) return "";
+    if (r && a.startsWith(`${r}/`)) return a.slice(r.length + 1);
+    return a;
+  }
+
+  function resolveUserPath(value) {
+    const v = String(value || "").trim();
+    if (!v) return { abs: "", rel: "" };
+    if (v.startsWith("/")) return { abs: v, rel: v };
+    const root = effectiveRoot();
+    if (!root.startsWith("/")) {
+      return { abs: "", rel: v, error: "填了相对路径，需要先设置以 / 开头的根路径" };
+    }
+    return { abs: joinRootPath(root, v), rel: v };
+  }
+
+  function renderRootHint() {
+    const def = machineRootDir();
+    const cur = el.rootDir.value.trim();
+    const eff = effectiveRoot();
+    if (cur && !cur.startsWith("/")) {
+      el.rootDirHint.textContent = "根路径需以 / 开头（仅对数据目录和输出目录生效）";
+      el.rootDirHint.className = "field-hint bad";
+      return;
+    }
+    const parts = ["仅对数据目录和输出目录生效", `当前根路径：${eff || "未配置"}`];
+    if (def && eff && def !== eff) parts.push(`机器默认：${def}`);
+    else if (!cur && def) parts.push("留空自动使用该机器的服务器输入目录");
+    el.rootDirHint.textContent = parts.join("　·　");
+    el.rootDirHint.className = "field-hint";
+  }
+
+  function flashField(node) {
+    if (!node) return;
+    node.classList.add("flash");
+    setTimeout(() => node.classList.remove("flash"), 900);
+  }
+
   // ---------- 地址提示 ----------
   function renderPathHint(target, data) {
     const hint = target === "dataDir" ? el.dataDirHint : el.outDirHint;
     if (!data || data.error) {
-      hint.textContent = (data && data.error) || "需要绝对路径";
+      hint.textContent = (data && data.error) || PATH_HINT_DEFAULT[target];
       hint.className = "field-hint";
       return;
     }
@@ -250,23 +573,36 @@
       else if (data.remote.exists) parts.push(data.remote.isdir ? "远端可见" : "远端存在（不是目录）");
       else parts.push("远端不存在");
     }
-    hint.textContent = parts.join("　·　");
+    const prefix = data._display ? `实际路径：${data._display}　·　` : "";
+    hint.textContent = prefix + parts.join("　·　");
     hint.className = "field-hint";
   }
 
   async function checkPath(target) {
-    const value = (target === "dataDir" ? el.dataDir : el.outDir).value.trim();
-    if (!value.startsWith("/")) {
-      renderPathHint(target, { error: value ? "需要绝对路径（以 / 开头）" : "" });
+    const raw = (target === "dataDir" ? el.dataDir : el.outDir).value.trim();
+    const hint = target === "dataDir" ? el.dataDirHint : el.outDirHint;
+    if (!raw) {
+      hint.textContent = PATH_HINT_DEFAULT[target];
+      hint.className = "field-hint";
       return;
     }
-    const q = new URLSearchParams({ path: value });
+    const res = resolveUserPath(raw);
+    if (res.error) {
+      renderPathHint(target, { error: res.error });
+      return;
+    }
+    if (!res.abs.startsWith("/")) {
+      renderPathHint(target, { error: "需要绝对路径（以 / 开头），或设置根路径后填相对路径" });
+      return;
+    }
+    const q = new URLSearchParams({ path: res.abs });
     if (state.where !== "local" && state.machine) {
       q.set("machine", state.machine);
       q.set("remote", "1");
     }
     try {
       const data = await api(`/api/pipeline/pathinfo?${q.toString()}`);
+      data._display = res.abs;
       renderPathHint(target, data);
     } catch (e) {
       renderPathHint(target, { error: "检查失败" });
@@ -305,14 +641,25 @@
     const prev = state.machine;
     state.machine = tag;
 
-    // 用户没改过默认地址时，切换机器自动换成该机器的默认地址
+    // 根路径：用户没改过就跟着机器走（默认 = 该机器的服务器输入目录）
+    const mRoot = m.root_dir || m.ai_parent || "";
+    const curRoot = el.rootDir.value.trim();
+    if (!curRoot || curRoot === state.idleRoot || !byUser) {
+      el.rootDir.value = mRoot;
+    }
+    state.idleRoot = mRoot;
+
+    // 用户没改过默认地址时，切换机器自动换成该机器的默认地址（相对根路径）
+    const effRoot = effectiveRoot();
+    const defData = toRelativePath(m.data_dir || "", effRoot);
+    const defOut = toRelativePath(m.out_dir || "", effRoot);
     const dataDir = el.dataDir.value.trim();
     const outDir = el.outDir.value.trim();
     if (!dataDir || dataDir === state.idleDataDir || !byUser) {
-      el.dataDir.value = m.data_dir || "";
+      el.dataDir.value = defData;
     }
     if (!outDir || outDir === state.idleOutDir || !byUser) {
-      el.outDir.value = m.out_dir || "";
+      el.outDir.value = defOut;
     }
     if (!el.xlsx.value.trim() && m.category_xlsx) el.xlsx.value = m.category_xlsx;
     if (!el.pinglei.value.trim() && m.pinglei_name) el.pinglei.value = m.pinglei_name;
@@ -324,17 +671,18 @@
     }
     state.idlePython = m.python || "";
 
-    state.idleDataDir = m.data_dir || "";
-    state.idleOutDir = m.out_dir || "";
-    el.machineHint.textContent = m.data_dir
-      ? `默认数据目录：${m.data_dir}`
-      : `${m.label}：未配置默认包名，请手动填写数据目录`;
+    state.idleDataDir = defData;
+    state.idleOutDir = defOut;
+    el.machineHint.textContent = mRoot
+      ? `默认根路径（服务器输入目录）：${mRoot}`
+      : `${m.label}：未配置默认输入目录，请手动填写根路径`;
     // 换机器后旧的探测结果作废
     el.envPanel.hidden = true;
     el.envPanel.innerHTML = "";
     el.envStatus.textContent = "检测该机器上可用的 Python 解释器";
     renderMachineEnv();
     renderMachines();
+    renderRootHint();
     renderPathHint("dataDir", null);
     renderPathHint("outDir", null);
     schedulePathCheck("dataDir");
@@ -810,16 +1158,27 @@
       if (!items.length) throw new Error("请先填写 check_error");
       if (bad.length) throw new Error(`check_error 只能填数字：${bad.slice(0, 4).join("、")}`);
     }
-    const dataDir = el.dataDir.value.trim();
-    if (!dataDir.startsWith("/")) throw new Error("数据目录必须是绝对路径（可从第一页复制）");
+    const dataRaw = el.dataDir.value.trim();
+    const dataRes = resolveUserPath(dataRaw);
+    if (!dataRes.abs) {
+      throw new Error(dataRes.error || "请填写数据目录（可填相对根路径的相对路径）");
+    }
+    if (!dataRes.abs.startsWith("/")) {
+      throw new Error("数据目录必须是绝对路径，或设置根路径后填相对路径");
+    }
+    const outRaw = el.outDir.value.trim();
+    const outRes = resolveUserPath(outRaw);
+    if (outRaw && !outRes.abs.startsWith("/")) {
+      throw new Error(outRes.error || "输出目录必须是绝对路径，或设置根路径后填相对路径");
+    }
     if (!state.machine) throw new Error("请先选择 60T 或 40T 机器");
     return {
       stage,
       machine: state.machine,
       where: state.where,
       check_error: items.join(","),
-      data_dir: dataDir,
-      out_dir: el.outDir.value.trim(),
+      data_dir: dataRes.abs,
+      out_dir: outRes.abs,
       stat_root: el.statRoot.value.trim(),
       address: el.address.value.trim(),
       pinglei_name: el.pinglei.value.trim(),
@@ -915,6 +1274,7 @@
       renderStages();
       applyDefaults(cfg.defaults || {});
       renderDeps(cfg);
+      await loadPresets();
       el.cfgState.textContent = "就绪";
 
       // 优先级：URL 参数 > 上次保存 > 第一台机器默认
@@ -938,8 +1298,11 @@
         if (saved.python) el.pythonPath.value = saved.python;
         if (saved.stat_root) el.statRoot.value = saved.stat_root;
         if (saved.sample_limit) el.sampleLimit.value = String(saved.sample_limit);
-        if (saved.data_dir) el.dataDir.value = saved.data_dir;
-        if (saved.out_dir) el.outDir.value = saved.out_dir;
+        if (saved.root_dir) el.rootDir.value = saved.root_dir;
+        // 兼容旧版本保存的绝对路径：在根路径下的转成相对路径显示
+        const root = effectiveRoot();
+        if (saved.data_dir) el.dataDir.value = toRelativePath(saved.data_dir, root);
+        if (saved.out_dir) el.outDir.value = toRelativePath(saved.out_dir, root);
         if (saved.xlsx) el.xlsx.value = saved.xlsx;
       }
 
@@ -958,6 +1321,8 @@
         if (cfg.busy.task_id && !state.running) reattach(cfg.busy);
       }
       renderIdHint();
+      renderPresets();
+      renderRootHint();
       checkPath("dataDir");
       checkPath("outDir");
       saveForm();
@@ -1029,7 +1394,17 @@
       });
     });
 
-    el.checkError.addEventListener("input", () => { renderIdHint(); saveForm(); });
+    el.checkError.addEventListener("input", () => {
+      renderIdHint();
+      renderPresets();
+      saveForm();
+    });
+    el.rootDir.addEventListener("input", () => {
+      renderRootHint();
+      saveForm();
+      schedulePathCheck("dataDir");
+      schedulePathCheck("outDir");
+    });
     ["dataDir", "outDir"].forEach((key) => {
       const input = $(key);
       input.addEventListener("input", () => {
@@ -1039,6 +1414,22 @@
     });
     [el.address, el.pinglei, el.mode, el.autoMode, el.statRoot, el.xlsx, el.sampleLimit]
       .forEach((node) => node.addEventListener("change", saveForm));
+
+    // 方案管理
+    el.btnPresetNew.addEventListener("click", () => openPresetEditor(null));
+    el.btnPresetSave.addEventListener("click", savePreset);
+    el.btnPresetCancel.addEventListener("click", closePresetEditor);
+    el.btnPresetClose.addEventListener("click", closePresetEditor);
+    el.presetIds.addEventListener("input", renderPresetIdHint);
+    el.presetName.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); savePreset(); }
+    });
+    el.presetModal.addEventListener("click", (e) => {
+      if (e.target === el.presetModal) closePresetEditor();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !el.presetModal.hidden) closePresetEditor();
+    });
 
     el.btnEnvProbe.addEventListener("click", () => probeEnv(true));
 

@@ -148,6 +148,8 @@ pipeline:
     "60T":
       python: "/home/nvidia/miniforge3/envs/yolo26/bin/python"
       category_xlsx: "/path/to/瓶子编码表.xlsx"
+      root_dir: ""                 # 报告生成台根路径，留空 = 该目标的 paths.ai_parent（服务器输入目录）
     "40T":
       python: "/home/nvidia/miniconda3/envs/testing_bottle_pipline/bin/python"
       category_xlsx: ""
+      root_dir: ""                 # 报告生成台根路径，留空 = 该目标的 paths.ai_parent（服务器输入目录）

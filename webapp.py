@@ -949,6 +949,7 @@ PIPELINE_DEFAULTS: Dict[str, Any] = {
     "auto_chain": True,
     "remote_work_dir": "/tmp/ai_console_pipeline",
     "remote_python": "python3",
+    "root_dir": "",
     "machine_map": {},
     "machines": {},
 }
@@ -1015,6 +1016,8 @@ def _pipeline_machines(pcfg: Optional[dict] = None) -> List[dict]:
         ov = overrides.get(tag) or {}
         pkg = str(ov.get("package_name") or pcfg.get("package_name") or "").strip()
         ai_parent = str(t.ai_parent or "")
+        # 根路径默认 = 该目标服务器的输入目录（config.yaml 的 paths.ai_parent），可按机器覆盖
+        root_dir = str(ov.get("root_dir") or pcfg.get("root_dir") or ai_parent).strip() or ai_parent
         data_dir = posixpath.join(ai_parent, pkg) if (ai_parent and pkg) else ""
         out.append({
             "tag": tag,
@@ -1025,6 +1028,7 @@ def _pipeline_machines(pcfg: Optional[dict] = None) -> List[dict]:
             "port": t.conn.get("port", 22),
             "user": t.conn.get("user"),
             "ai_parent": ai_parent,
+            "root_dir": root_dir,
             "landing": t.landing or "",
             "package_name": pkg,
             "python": str(ov.get("python") or pcfg.get("remote_python") or "python3"),
@@ -2307,6 +2311,155 @@ PIPELINE_STAGES = [
 ]
 
 
+# ---------- 方案管理（跨 IP 共享：落盘到服务端 _state/pipeline_presets.json） ----------
+PRESET_LIMIT = 10
+PRESET_FILE = os.path.join(HERE, "_state", "pipeline_presets.json")
+_PRESET_LOCK = threading.Lock()
+DEFAULT_PRESETS = [
+    {
+        "name": "优质3A",
+        "ids": "83,86,109,110,111,112,113,114,115,116,117,118,125,126,127,128,"
+               "130,131,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149",
+    },
+]
+
+
+def _preset_normalize(preset: Any) -> Optional[dict]:
+    if not isinstance(preset, dict):
+        return None
+    pid = str(preset.get("id") or "").strip()
+    name = str(preset.get("name") or "").strip()
+    raw = str(preset.get("ids") or "").strip()
+    if not pid or not name:
+        return None
+    ids = [x for x in _PIPELINE_ID_SPLIT.split(raw) if x and x.isdigit()]
+    if not ids:
+        return None
+    out = {"id": pid, "name": name, "ids": ",".join(ids)}
+    if preset.get("updatedAt"):
+        out["updatedAt"] = str(preset.get("updatedAt"))
+    return out
+
+
+def _preset_load() -> List[dict]:
+    """读取方案列表；文件不存在时写入默认方案（优质3A）。调用方需持 _PRESET_LOCK。"""
+    items: List[dict] = []
+    exists = os.path.isfile(PRESET_FILE)
+    if exists:
+        try:
+            with open(PRESET_FILE, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            seq = raw.get("presets") if isinstance(raw, dict) else raw
+            for it in (seq or []):
+                norm = _preset_normalize(it)
+                if norm and all(norm["id"] != x["id"] for x in items):
+                    items.append(norm)
+        except Exception:
+            items = []
+    if not exists:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        items = [{"id": uuid.uuid4().hex[:12], "name": p["name"], "ids": p["ids"],
+                  "updatedAt": now} for p in DEFAULT_PRESETS]
+        _preset_write(items)
+    return items
+
+
+def _preset_write(items: List[dict]) -> None:
+    os.makedirs(os.path.dirname(PRESET_FILE), exist_ok=True)
+    tmp = PRESET_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"presets": items}, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, PRESET_FILE)
+
+
+def _preset_payload(body: dict) -> Any:
+    """校验方案名称与品类ID，返回 (name, ids, error)。"""
+    name = str(body.get("name") if isinstance(body, dict) else "").strip()
+    raw_ids = str(body.get("ids") if isinstance(body, dict) else "").strip()
+    if not name:
+        return "", "", "请填写方案名称"
+    if len(name) > 40:
+        return "", "", "方案名称不能超过 40 个字符"
+    parts = [x for x in _PIPELINE_ID_SPLIT.split(raw_ids) if x]
+    if not parts:
+        return "", "", "请至少填写一个品类ID"
+    bad = [x for x in parts if not x.isdigit()]
+    if bad:
+        return "", "", "品类ID 只能填数字（逗号/分号/空格分隔）：" + "、".join(bad[:5])
+    return name, ",".join(parts), None
+
+
+def _preset_result(items: List[dict], **extra: Any):
+    return jsonify(ok=True, presets=items, max=PRESET_LIMIT, **extra)
+
+
+@app.get("/api/pipeline/presets")
+def api_pipeline_presets():
+    with _PRESET_LOCK:
+        items = _preset_load()
+    return _preset_result(items)
+
+
+@app.post("/api/pipeline/presets")
+def api_pipeline_preset_create():
+    body = request.get_json(silent=True) or {}
+    name, ids, err = _preset_payload(body)
+    if err:
+        return jsonify(ok=False, error=err), 400
+    with _PRESET_LOCK:
+        items = _preset_load()
+        if len(items) >= PRESET_LIMIT:
+            return jsonify(ok=False, error=f"方案数量已达上限（最多 {PRESET_LIMIT} 个）",
+                           max=PRESET_LIMIT, presets=items), 400
+        if any(x["name"] == name for x in items):
+            return jsonify(ok=False, error=f"方案名称「{name}」已存在"), 400
+        preset = {"id": uuid.uuid4().hex[:12], "name": name, "ids": ids,
+                  "updatedAt": time.strftime("%Y-%m-%d %H:%M:%S")}
+        items.append(preset)
+        try:
+            _preset_write(items)
+        except Exception as e:
+            return jsonify(ok=False, error=f"保存方案失败: {e}"), 500
+    return _preset_result(items, preset=preset)
+
+
+@app.put("/api/pipeline/presets/<pid>")
+def api_pipeline_preset_update(pid: str):
+    body = request.get_json(silent=True) or {}
+    name, ids, err = _preset_payload(body)
+    if err:
+        return jsonify(ok=False, error=err), 400
+    with _PRESET_LOCK:
+        items = _preset_load()
+        cur = next((x for x in items if x["id"] == pid), None)
+        if cur is None:
+            return jsonify(ok=False, error="方案不存在或已被删除"), 404
+        if any(x["id"] != pid and x["name"] == name for x in items):
+            return jsonify(ok=False, error=f"方案名称「{name}」已存在"), 400
+        cur["name"] = name
+        cur["ids"] = ids
+        cur["updatedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            _preset_write(items)
+        except Exception as e:
+            return jsonify(ok=False, error=f"保存方案失败: {e}"), 500
+    return _preset_result(items, preset=dict(cur))
+
+
+@app.delete("/api/pipeline/presets/<pid>")
+def api_pipeline_preset_delete(pid: str):
+    with _PRESET_LOCK:
+        items = _preset_load()
+        if not any(x["id"] == pid for x in items):
+            return jsonify(ok=False, error="方案不存在或已被删除"), 404
+        items = [x for x in items if x["id"] != pid]
+        try:
+            _preset_write(items)
+        except Exception as e:
+            return jsonify(ok=False, error=f"保存方案失败: {e}"), 500
+    return _preset_result(items)
+
+
 @app.get("/api/pipeline/config")
 def api_pipeline_config():
     pcfg = _pipeline_cfg()
@@ -2326,6 +2479,7 @@ def api_pipeline_config():
             "scripts_dir": pcfg["scripts_dir"],
             "python": pcfg["python"],
             "remote_python": pcfg["remote_python"],
+            "root_dir": str(pcfg.get("root_dir") or ""),
             "auto_chain": bool(pcfg.get("auto_chain")),
         },
         deps={mod: {"ok": ok, "package": _PIPELINE_DEP_MODULES[mod]}
